@@ -1,0 +1,18 @@
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+*.pyc
+*.db
+*.db-*
+*.db.*
+tokens.json
+.DS_Store
+/bookmark_diagnostic_*.json
+
+# Local backups and personal bookmark exports
+/backups/
+*.bak
+*.bak_*
+/x_bookmark_ids*.json
