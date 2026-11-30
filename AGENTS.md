@@ -1,0 +1,89 @@
+# X 收藏管理器维护指南
+
+这个项目把 X 帖子链接整理成一个本地收藏库。主流程是把 Notes 里的链接导入 SQLite，用 FxTwitter 补全帖子信息，再在网页里浏览、搜索和整理。取消 X 收藏通过已登录的 Chrome 单条执行。远端分页采集目前属于独立诊断流程。
+
+## 启动和运行环境
+
+- 安装依赖、创建 `.env` 和迁移数据库的步骤见 [README.md](README.md)。日常在仓库根目录激活 `.venv`，运行 `python -m flask --app app run --host 127.0.0.1 --port 8765`，然后打开 `http://127.0.0.1:8765`。
+- [requirements.txt](requirements.txt) 固定 Flask、Playwright、python-dotenv 和 requests 的版本，开发依赖记录来自 Python 3.15。SQLite 使用 Python 标准库。
+- [配置示例](.env.example) 中的 `FLASK_SECRET_KEY` 是启动所需的密钥，也用于 Flask 会话。X OAuth 的客户端 ID、回调地址及 Chrome 调试地址按需配置。直接运行 `python app.py` 会监听 `0.0.0.0:8765`，适用于局域网访问。
+- `app.py` 在导入时创建 Flask 应用并调用 `database.init_db()`，而 `database.py` 在导入时创建回收站表。即使只是导入应用做测试，也会打开源码同目录的 `bookmarks.db` 并可能初始化或升级表结构。
+
+## 模块和调用关系
+
+```mermaid
+flowchart LR
+    UI["浏览器中的首页和回收站"] --> APP["app.py · Flask 路由、模板、任务"]
+    APP --> DB["database.py · SQLite 读写"]
+    DB --> DATA[("bookmarks.db")]
+    APP --> FX["FxTwitter · 补全帖子信息"]
+    APP --> OAuth["X OAuth · 可选授权"]
+    OAuth --> TOKENS["tokens.json"]
+    APP --> CTRL["chrome_control.py · 单条取消收藏"]
+    CTRL --> CHROME["已登录的 Chrome · CDP"]
+    CAPTURE["独立采集与诊断脚本"] --> CHROME
+    CAPTURE --> REPORT["本地 ID 清单或诊断报告"]
+```
+
+| 文件 | 用途 |
+| --- | --- |
+| [app.py](app.py) | 主入口。包含 Flask 路由、`HTML` 和 `TRASH_HTML` 两套 Jinja 模板、内嵌 CSS 和 JavaScript、FxTwitter 请求、线程任务状态和 OAuth 回调。 |
+| [database.py](database.py) | 管理数据库位置、表和增量迁移。负责导入去重相关查询、元数据读写、取消收藏前的快照和本地恢复。 |
+| [chrome_control.py](chrome_control.py) | Playwright 连接本地 Chrome 调试端口，在新标签页里定位目标帖子、判断收藏状态、按需点击一次并等待确认。 |
+| [x_web.py](x_web.py) | 提供主流程共用的 `XWebError`。另保留早期直接请求 X 网页接口的取消收藏实现。当前 Flask 路由调用 `chrome_control.py`。 |
+| [bookmark_sync.py](bookmark_sync.py) | 较早的采集脚本。滚动 X 收藏页，递归提取和去重 Tweet ID，并在当前目录写入 `x_bookmark_ids.json`。 |
+| [bookmark_sync_diagnostic.py](bookmark_sync_diagnostic.py) | 较严格的分页诊断。按请求和响应游标验证链路，在当前目录生成带时间戳的诊断报告。 |
+| [bookmark_sync_probe2.py](bookmark_sync_probe2.py) | 检查初始响应中的分页相关字段。 |
+| [bookmark_sync_probe3.py](bookmark_sync_probe3.py) | 检查时间线指令、条目结构和响应对象。 |
+| [bookmark_sync_probe4.py](bookmark_sync_probe4.py) | 滚动数次，比较各页顶层帖子 ID 和上下游标。 |
+| [bookmark_sync_probe5.py](bookmark_sync_probe5.py) | 对照请求分页参数、响应游标和指令类型。 |
+| [integrate_delete.py](integrate_delete.py) | 早期集成取消收藏功能的一次性补丁脚本。执行时会尝试改写 `app.py`，日常启动和维护直接使用当前源码。 |
+| [.gitignore](.gitignore) | 排除本地密钥、数据库、备份、收藏导出、诊断报告和生成文件。 |
+
+## 功能如何运行
+
+### 导入、搜索和展示
+
+首页表单向 `POST /import-notes` 提交粘贴的文本。路由从普通链接或 Markdown 链接中匹配 `x.com` 和 `twitter.com` 帖子地址，提取数字 Tweet ID，按 ID 跳过重复项，记录本次匹配位置 `source_order`。SQLite 用 `tweet_id` 主键维持唯一性，并把新记录的元数据状态设为 `pending`。导入链接可离线完成。
+
+`GET /?q=...` 读取本地收藏，在 Python 中按正文、作者名、用户名、原帖地址和 Tweet ID 做不区分大小写的子串搜索。首页以卡片展示，Article 封面优先于一般媒体缩略图。数据库保存封面、头像和原帖等地址，图片由浏览器加载。现有表有 `category` 和 `tags` 字段，页面还没有分类或标签编辑入口。
+
+### 补全帖子信息
+
+`POST /start-fetch` 取本轮固定的候选快照，普通模式取 `pending`，批量重试取 `error`。每批 50、100 或 200 条决定线程怎样分组，整个任务会持续处理本轮候选。后台线程按条访问 FxTwitter，成功时写正文、作者、媒体类型、缩略图和可用的 Article 字段，失败时写 `error` 和错误摘要。缺失的 Article 字段保留已有值。`POST /retry-one` 可以重试单条。
+
+`GET /fetch-progress` 向前端提供进度，`POST /pause-fetch` 和 `POST /resume-fetch` 控制线程在请求之间暂停或继续。已完成的条目逐条写入 SQLite，任务进度保存在当前 Flask 进程的内存里，进程重启后重新从数据库状态选候选。这套逻辑也依赖单进程共享状态。
+
+### 取消 X 收藏和本地恢复
+
+1. 首页的 `POST /delete-bookmark` 检查会话中的 CSRF token 和 Tweet ID。随后 `prepare_delete()` 将完整收藏快照写入 `deleted_bookmarks` 并标为 `pending`，此时原记录仍在。
+2. `chrome_control.py` 连接 Chrome DevTools Protocol（CDP），默认地址为 `http://127.0.0.1:9223`。它在已登录 X 的浏览器会话中打开目标帖，页面显示已取消时直接通过，显示仍收藏时点击一次并等待页面确认。
+3. 远端结果确认后，`finalize_delete()` 在同一 SQLite 事务里移除原记录并标记快照为 `synced`。浏览器操作失败时使用 `fail_delete()`，保留原记录并记录错误。远端已确认而本地提交失败时，路由会提示检查两侧状态。
+4. `GET /trash` 展示快照及处理状态。`POST /restore-bookmark` 检查 CSRF 和已存在条目，只恢复 SQLite 里的收藏，并保留标为 `restored` 的历史。恢复动作不会在 X 上重新收藏。
+
+`GET /connect` 和 `GET /callback` 提供另一条可选的 OAuth PKCE 授权流程。回调校验 state，交换并保存令牌，首页据 `tokens.json` 显示授权状态。当前的 Notes 导入、FxTwitter 补全与 Chrome 取消收藏各自使用上文所述路径，Chrome 路径依赖浏览器自己的登录会话。
+
+### X 收藏分页采集
+
+采集脚本通过已登录的 Chrome 打开 X 收藏页、滚动并观察网页发出的请求。它们不经过 Flask 路由，也没有把采集结果自动合并进 SQLite。应用目前拥有本地导入和单条远端取消能力，完整的双向收藏同步尚未接入。
+
+诊断脚本从首屏开始对齐请求游标和响应底部游标，处理顶层帖子条目。独立运行诊断脚本时如需改端口，请通过进程环境变量设置 `X_BOOKMARK_CDP_URL`。较早的采集脚本和探针使用写在源码里的默认端口。代码要求看到明确的 Bottom 终止指令、终止页没有后续游标、链路没有请求错误或链外响应，才报告 `complete`。缺页、冲突、游标重复或缺少明确终止信号时保留 `incomplete`。空页和采集停止都可能出现在不完整链路里。排查时可先用合成响应验证 `parse_page()` 和 `analyze_pages()`，再按任务范围使用已登录的 Chrome。
+
+## 数据文件和维护入口
+
+- `bookmarks` 用 `tweet_id` 关联导入、卡片、元数据和恢复。旧数据库启动时由 `init_db()` 检查并补齐缺失字段。新增持久化字段时，检查新库建表与旧库迁移，再沿保存、更新、读取、展示和快照恢复逐处核对。元数据更新还有字段白名单。
+- `deleted_bookmarks` 用同一个 Tweet ID 保存最近一次操作的完整 JSON 快照、时间和状态。旧快照可能缺少新增字段，恢复逻辑按当前表的列筛选快照。
+- `bookmarks.db` 是本地数据，`backups/` 和 `*.bak*` 是历史源码或数据库副本。改功能从当前受 Git 跟踪的文件开始。迁移数据时停止应用后复制数据库，具体步骤见 [README.md](README.md)。
+- `.env`、`tokens.json`、数据库、ID 导出和诊断报告可能包含私人数据，保留在本机或私密备份中。`.venv/` 是依赖环境，`__pycache__/` 是 Python 缓存，`.vscode/` 是本地编辑器设置。
+
+## 修改和验证
+
+| 想改什么 | 从哪里开始 | 验证重点 |
+| --- | --- | --- |
+| 卡片、回收站或手机布局 | `app.py` 的两套内嵌模板和 `render_home()` | 桌面和手机布局、空状态、无封面、Article 卡片 |
+| 导入、搜索或新增字段 | `import_notes()`、`render_home()` 和 `database.py` | 重复导入、旧库升级、搜索以及旧快照恢复 |
+| 元数据来源或任务行为 | `fetch_one_metadata()`、`fetch_worker()`、进度路由 | 模拟接口成功和失败，检查失败项重试、暂停继续和逐条持久化 |
+| 回收站或 X 取消收藏 | `delete_bookmark_route()`、`chrome_control.py` 和数据库快照函数 | 模拟远端成功、失败和已取消状态，核对本地归档、保留和恢复 |
+| 新增远端同步 | 从诊断脚本理解分页证据和失败状态，再设计独立的写入流程 | 用固定测试数据复现重复游标、缺页和明确终止，保留本地已有收藏直到能可靠判断远端状态 |
+
+可以在临时目录复制应用源码，使用临时密钥、新 SQLite 库和 Flask test client 验证本地流程。需要覆盖旧库升级时，用备份副本或构造的旧表。对 FxTwitter 和 Chrome 路径先用模拟响应验证逻辑，涉及真实 X 收藏变动的实测应选定专用测试帖子。首页和回收站的样式分别存放，调整共用外观时记得检查两边。
