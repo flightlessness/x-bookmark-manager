@@ -34,7 +34,7 @@ flowchart LR
 | [chrome_control.py](chrome_control.py) | Playwright 连接本地 Chrome 调试端口，在新标签页里定位目标帖子、判断收藏状态、按需点击一次并等待确认。 |
 | [x_web.py](x_web.py) | 提供主流程共用的 `XWebError`。另保留早期直接请求 X 网页接口的取消收藏实现。当前 Flask 路由调用 `chrome_control.py`。 |
 | [bookmark_sync.py](scripts/legacy/bookmark_sync.py) | 较早的采集脚本。滚动 X 收藏页，递归提取和去重 Tweet ID，并在当前目录写入 `x_bookmark_ids.json`。 |
-| [bookmark_sync_diagnostic.py](scripts/diagnostics/bookmark_sync_diagnostic.py) | 较严格的分页诊断。按请求和响应游标验证链路，在当前目录生成带时间戳的诊断报告。 |
+| [bookmark_sync_diagnostic.py](scripts/diagnostics/bookmark_sync_diagnostic.py) | 旧收藏页按请求和响应游标验证链路。跳转到 History 时读取 Bookmarks 标签已显示的帖子并生成部分报告。 |
 | [bookmark_sync_probe2.py](scripts/legacy/bookmark_sync_probe2.py) | 检查初始响应中的分页相关字段。 |
 | [bookmark_sync_probe3.py](scripts/legacy/bookmark_sync_probe3.py) | 检查时间线指令、条目结构和响应对象。 |
 | [bookmark_sync_probe4.py](scripts/legacy/bookmark_sync_probe4.py) | 滚动数次，比较各页顶层帖子 ID 和上下游标。 |

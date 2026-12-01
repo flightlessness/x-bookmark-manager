@@ -36,6 +36,8 @@ python -m flask --app app run --host 127.0.0.1 --port 8765
 python scripts/diagnostics/bookmark_sync_diagnostic.py
 ```
 
+X 将收藏页跳转到 History 时，脚本会滚动 Bookmarks 标签，并记录页面实际显示的收藏。这类报告标记为部分采集，适合预览和导入读到的条目。
+
 在应用首页打开 **从 X 诊断报告导入**，选择生成的 `bookmark_diagnostic_*.json`，预览后确认新增。报告显示采集不完整时，仍可以导入已经读到的帖子。已有本地收藏会保留。网页导入会写入本地 SQLite，采集脚本生成的诊断报告保留在本机。
 
 ## 迁移到另一台电脑

@@ -192,6 +192,70 @@ def analyze_report(report):
     return analysis
 
 
+BOOKMARK_ROWS = """() => {
+    const headings = [...document.querySelectorAll("h2")];
+    const saved = '[data-testid="removeBookmark"], button[aria-label="Remove bookmark"], '
+        + 'button[aria-label*="Bookmark" i][aria-pressed="true"]';
+    const timeline = headings.find(node => node.textContent.trim() === "Timeline")?.closest("section");
+    if (timeline) {
+        return [...timeline.querySelectorAll("li[data-index]")].flatMap(row => {
+            const card = row.querySelector('[role="link"][data-href*="/status/"]');
+            const id = card?.getAttribute("data-href").match(/^\\/[^/]+\\/status\\/(\\d+)$/)?.[1];
+            return id && card.querySelector(saved) ? [[Number(row.dataset.index), id]] : [];
+        });
+    }
+
+    const bookmarks = headings.find(node => node.textContent.trim() === "Bookmarks");
+    const feed = bookmarks?.closest("section") ?? document.querySelector('[data-testid="primaryColumn"]');
+    return [...(feed?.querySelectorAll('article[data-testid="tweet"]') ?? [])].flatMap(card => {
+        const path = card.querySelector("time")?.closest('a[href*="/status/"]')?.pathname;
+        const id = path?.match(/^\\/[^/]+\\/status\\/(\\d+)$/)?.[1];
+        return id && card.querySelector(saved) ? [[null, id]] : [];
+    });
+}"""
+
+
+def capture_history_bookmarks(page, records):
+    tab = page.get_by_role("tab", selected=True).filter(has_text="Bookmarks")
+    tab.wait_for(state="visible", timeout=15000)
+
+    indexed = {}
+    observed = {}
+    idle_rounds = 0
+    conflict = False
+    try:
+        for step in range(1, MAX_SCROLLS + 1):
+            size = len(observed)
+            offset = page.evaluate("window.scrollY")
+            for index, tweet_id in page.evaluate(BOOKMARK_ROWS):
+                if index is not None:
+                    if index in indexed and indexed[index] != tweet_id:
+                        conflict = True
+                        return "rendered_order_changed"
+                    indexed[index] = tweet_id
+                observed[tweet_id] = None
+            if step % 25 == 0:
+                print(f"[诊断] 已滚动 {step} 次，观察到 {len(observed)} 条收藏。")
+            page.evaluate("window.scrollBy(0, Math.floor(window.innerHeight * 0.65))")
+            page.wait_for_timeout(450)
+            progressed = len(observed) != size or page.evaluate("window.scrollY") != offset
+            idle_rounds = 0 if progressed else idle_rounds + 1
+            if idle_rounds >= IDLE_LIMIT * 2:
+                return "rendered_no_progress"
+        return "rendered_scroll_limit"
+    finally:
+        if observed and not conflict:
+            records.append({
+                "source": "rendered_bookmarks",
+                "request_cursor": None,
+                "page": {
+                    "tweet_ids": list(observed),
+                    "bottom_cursor": None,
+                    "terminal": False,
+                },
+            })
+
+
 def capture_bookmarks(records):
     with sync_playwright() as playwright:
         browser = playwright.chromium.connect_over_cdp(CDP_URL, timeout=15000)
@@ -247,6 +311,13 @@ def capture_bookmarks(records):
             if response is not None and not response.ok:
                 raise RuntimeError(f"收藏页面加载失败，HTTP {response.status}。")
             page.wait_for_timeout(8000)
+            if urlparse(page.url).path.rstrip("/") == "/i/history":
+                page.remove_listener("request", on_request)
+                page.remove_listener("requestfinished", on_finished)
+                page.remove_listener("requestfailed", on_failed)
+                pending.clear()
+                records.clear()
+                return capture_history_bookmarks(page, records)
 
             idle_rounds = 0
             for step in range(1, MAX_SCROLLS + 1):

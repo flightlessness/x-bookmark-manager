@@ -78,7 +78,7 @@ def delete_bookmark(tweet_id):
                 )
 
             target_link = page.locator(
-                f'a[href*="/status/{tweet_id}"]'
+                f'a[href$="/status/{tweet_id}"]'
             )
 
             article = page.locator("article").filter(
@@ -96,11 +96,13 @@ def delete_bookmark(tweet_id):
                 )
 
             remove_button = article.locator(
-                '[data-testid="removeBookmark"]'
+                '[data-testid="removeBookmark"], '
+                'button[aria-label*="Bookmark" i][aria-pressed="true"]'
             )
 
             add_button = article.locator(
-                '[data-testid="bookmark"]'
+                '[data-testid="bookmark"], '
+                'button[aria-label*="Bookmark" i][aria-pressed="false"]'
             )
 
             print("[Chrome] Checking current bookmark state")
