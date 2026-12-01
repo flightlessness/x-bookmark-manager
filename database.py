@@ -123,6 +123,22 @@ def update_metadata(tweet_id, metadata):
             values
         )
 
+def get_bookmark_ids():
+    with get_connection() as conn:
+        return {row["tweet_id"] for row in conn.execute("SELECT tweet_id FROM bookmarks")}
+
+
+def import_remote_bookmarks(tweet_ids):
+    rows = ((tweet_id, f"https://x.com/i/web/status/{tweet_id}") for tweet_id in tweet_ids)
+    with get_connection() as conn:
+        cursor = conn.executemany("""
+            INSERT INTO bookmarks (tweet_id, url)
+            VALUES (?, ?)
+            ON CONFLICT(tweet_id) DO NOTHING
+        """, rows)
+        return cursor.rowcount
+
+
 def get_all_bookmarks():
     with get_connection() as conn:
         rows = conn.execute("""

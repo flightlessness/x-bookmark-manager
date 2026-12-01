@@ -157,6 +157,41 @@ def analyze_pages(records):
     return result("incomplete", "cursor_loop")
 
 
+def analyze_report(report):
+    """Validate an uploaded diagnostic report and recompute the captured chain."""
+    if not isinstance(report, dict) or not isinstance(report.get("requests"), list):
+        raise ValueError("报告缺少请求记录")
+
+    records = report["requests"]
+    for record in records:
+        if not isinstance(record, dict):
+            raise ValueError("请求记录格式无效")
+        page = record.get("page")
+        if page is None:
+            if "error" not in record:
+                raise ValueError("请求记录缺少响应和错误信息")
+            continue
+        if (
+            not isinstance(page, dict)
+            or "request_cursor" not in record
+            or not isinstance(record["request_cursor"], (str, type(None)))
+            or "bottom_cursor" not in page
+            or not isinstance(page["bottom_cursor"], (str, type(None)))
+            or not isinstance(page.get("terminal"), bool)
+            or not isinstance(page.get("tweet_ids"), list)
+            or not all(
+                isinstance(tweet_id, str) and tweet_id.isascii() and tweet_id.isdigit()
+                for tweet_id in page["tweet_ids"]
+            )
+        ):
+            raise ValueError("响应记录格式无效")
+
+    analysis = analyze_pages(records)
+    if report.get("capture_error"):
+        analysis.update(status="incomplete", reason="capture_error")
+    return analysis
+
+
 def capture_bookmarks(records):
     with sync_playwright() as playwright:
         browser = playwright.chromium.connect_over_cdp(CDP_URL, timeout=15000)

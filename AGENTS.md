@@ -1,6 +1,6 @@
 # X 收藏管理器维护指南
 
-这个项目把 X 帖子链接整理成一个本地收藏库。主流程是把 Notes 里的链接导入 SQLite，用 FxTwitter 补全帖子信息，再在网页里浏览、搜索和整理。取消 X 收藏通过已登录的 Chrome 单条执行。远端分页采集目前属于独立诊断流程。
+这个项目把 X 帖子链接整理成一个本地收藏库。主流程是把 Notes 里的链接导入 SQLite，用 FxTwitter 补全帖子信息，再在网页里浏览、搜索和整理。取消 X 收藏通过已登录的 Chrome 单条执行。远端分页由独立脚本运行，网页可以预览报告并导入新增收藏。
 
 ## 启动和运行环境
 
@@ -23,21 +23,22 @@ flowchart LR
     CTRL --> CHROME["已登录的 Chrome · CDP"]
     CAPTURE["独立采集与诊断脚本"] --> CHROME
     CAPTURE --> REPORT["本地 ID 清单或诊断报告"]
+    REPORT -->|"上传诊断报告"| APP
 ```
 
 | 文件 | 用途 |
 | --- | --- |
 | [app.py](app.py) | 主入口。包含 Flask 路由、`HTML` 和 `TRASH_HTML` 两套 Jinja 模板、内嵌 CSS 和 JavaScript、FxTwitter 请求、线程任务状态和 OAuth 回调。 |
+| [templates/bookmark_sync.html](templates/bookmark_sync.html) | 同步导入页，负责上传报告、展示采集状态和确认新增。 |
 | [database.py](database.py) | 管理数据库位置、表和增量迁移。负责导入去重相关查询、元数据读写、取消收藏前的快照和本地恢复。 |
 | [chrome_control.py](chrome_control.py) | Playwright 连接本地 Chrome 调试端口，在新标签页里定位目标帖子、判断收藏状态、按需点击一次并等待确认。 |
 | [x_web.py](x_web.py) | 提供主流程共用的 `XWebError`。另保留早期直接请求 X 网页接口的取消收藏实现。当前 Flask 路由调用 `chrome_control.py`。 |
-| [bookmark_sync.py](bookmark_sync.py) | 较早的采集脚本。滚动 X 收藏页，递归提取和去重 Tweet ID，并在当前目录写入 `x_bookmark_ids.json`。 |
-| [bookmark_sync_diagnostic.py](bookmark_sync_diagnostic.py) | 较严格的分页诊断。按请求和响应游标验证链路，在当前目录生成带时间戳的诊断报告。 |
-| [bookmark_sync_probe2.py](bookmark_sync_probe2.py) | 检查初始响应中的分页相关字段。 |
-| [bookmark_sync_probe3.py](bookmark_sync_probe3.py) | 检查时间线指令、条目结构和响应对象。 |
-| [bookmark_sync_probe4.py](bookmark_sync_probe4.py) | 滚动数次，比较各页顶层帖子 ID 和上下游标。 |
-| [bookmark_sync_probe5.py](bookmark_sync_probe5.py) | 对照请求分页参数、响应游标和指令类型。 |
-| [integrate_delete.py](integrate_delete.py) | 早期集成取消收藏功能的一次性补丁脚本。执行时会尝试改写 `app.py`，日常启动和维护直接使用当前源码。 |
+| [bookmark_sync.py](scripts/legacy/bookmark_sync.py) | 较早的采集脚本。滚动 X 收藏页，递归提取和去重 Tweet ID，并在当前目录写入 `x_bookmark_ids.json`。 |
+| [bookmark_sync_diagnostic.py](scripts/diagnostics/bookmark_sync_diagnostic.py) | 较严格的分页诊断。按请求和响应游标验证链路，在当前目录生成带时间戳的诊断报告。 |
+| [bookmark_sync_probe2.py](scripts/legacy/bookmark_sync_probe2.py) | 检查初始响应中的分页相关字段。 |
+| [bookmark_sync_probe3.py](scripts/legacy/bookmark_sync_probe3.py) | 检查时间线指令、条目结构和响应对象。 |
+| [bookmark_sync_probe4.py](scripts/legacy/bookmark_sync_probe4.py) | 滚动数次，比较各页顶层帖子 ID 和上下游标。 |
+| [bookmark_sync_probe5.py](scripts/legacy/bookmark_sync_probe5.py) | 对照请求分页参数、响应游标和指令类型。 |
 | [.gitignore](.gitignore) | 排除本地密钥、数据库、备份、收藏导出、诊断报告和生成文件。 |
 
 ## 功能如何运行
@@ -65,7 +66,7 @@ flowchart LR
 
 ### X 收藏分页采集
 
-采集脚本通过已登录的 Chrome 打开 X 收藏页、滚动并观察网页发出的请求。它们不经过 Flask 路由，也没有把采集结果自动合并进 SQLite。应用目前拥有本地导入和单条远端取消能力，完整的双向收藏同步尚未接入。
+采集脚本通过已登录的 Chrome 打开 X 收藏页、滚动并观察网页发出的请求。采集本身由命令行运行。首页链接打开 `GET /sync`。上传诊断 JSON 后，`POST /sync/preview` 重新校验分页链，展示已读、已有和可新增数量。确认后 `POST /sync/import` 从签名预览读取新增 ID，用单个 SQLite 事务去重写入，已有记录保持原值。部分采集也能导入已读到的新增内容。远端状态对账和自动采集留待后续。
 
 诊断脚本从首屏开始对齐请求游标和响应底部游标，处理顶层帖子条目。独立运行诊断脚本时如需改端口，请通过进程环境变量设置 `X_BOOKMARK_CDP_URL`。较早的采集脚本和探针使用写在源码里的默认端口。代码要求看到明确的 Bottom 终止指令、终止页没有后续游标、链路没有请求错误或链外响应，才报告 `complete`。缺页、冲突、游标重复或缺少明确终止信号时保留 `incomplete`。空页和采集停止都可能出现在不完整链路里。排查时可先用合成响应验证 `parse_page()` 和 `analyze_pages()`，再按任务范围使用已登录的 Chrome。
 
@@ -84,6 +85,6 @@ flowchart LR
 | 导入、搜索或新增字段 | `import_notes()`、`render_home()` 和 `database.py` | 重复导入、旧库升级、搜索以及旧快照恢复 |
 | 元数据来源或任务行为 | `fetch_one_metadata()`、`fetch_worker()`、进度路由 | 模拟接口成功和失败，检查失败项重试、暂停继续和逐条持久化 |
 | 回收站或 X 取消收藏 | `delete_bookmark_route()`、`chrome_control.py` 和数据库快照函数 | 模拟远端成功、失败和已取消状态，核对本地归档、保留和恢复 |
-| 新增远端同步 | 从诊断脚本理解分页证据和失败状态，再设计独立的写入流程 | 用固定测试数据复现重复游标、缺页和明确终止，保留本地已有收藏直到能可靠判断远端状态 |
+| 远端分页与导入 | 诊断脚本、`/sync` 路由与导入模板 | 用固定样本覆盖重复游标、缺页、明确终止、重复导入和本地记录保留 |
 
 可以在临时目录复制应用源码，使用临时密钥、新 SQLite 库和 Flask test client 验证本地流程。需要覆盖旧库升级时，用备份副本或构造的旧表。对 FxTwitter 和 Chrome 路径先用模拟响应验证逻辑，涉及真实 X 收藏变动的实测应选定专用测试帖子。首页和回收站的样式分别存放，调整共用外观时记得检查两边。

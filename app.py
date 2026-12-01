@@ -11,11 +11,14 @@ from urllib.parse import urlencode
 
 import requests
 from flask import (
-    Flask, redirect, render_template_string, request, session, jsonify
+    Flask, redirect, render_template, render_template_string, request, session,
+    jsonify, url_for
 )
 from dotenv import load_dotenv
+from itsdangerous import BadData, URLSafeSerializer
 
 from chrome_control import delete_bookmark as x_delete_bookmark
+from scripts.diagnostics.bookmark_sync_diagnostic import analyze_report
 from x_web import XWebError
 
 from database import (
@@ -24,7 +27,8 @@ from database import (
     update_metadata, get_fetch_candidates,
     get_metadata_counts,
     prepare_delete, finalize_delete, fail_delete,
-    get_deleted_bookmarks, restore_deleted_bookmark
+    get_deleted_bookmarks, restore_deleted_bookmark,
+    get_bookmark_ids, import_remote_bookmarks
 )
 
 load_dotenv()
@@ -378,7 +382,7 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 <div class="panel">
     <h1>X 收藏管理器</h1>
     <p class="muted">把散落的收藏，变成自己的视觉化知识库。</p>
-    <p><a href="/trash" style="color:#1769aa; text-decoration:none; font-size:14px;">打开回收站 ↗</a></p>
+    <p><a href="/trash" style="color:#1769aa; text-decoration:none; font-size:14px;">打开回收站 ↗</a> · <a href="{{ url_for('sync_home') }}">从 X 诊断报告导入</a></p>
     <div class="count">{{ count }}</div>
     <p class="muted">条本地收藏</p>
     <div class="stats">
@@ -575,9 +579,9 @@ async function startFetch(retry) {
             alert(result.message || "无法启动任务");
             return;
         }
+        seenActiveTask = true;
+        finishedRefreshDone = false;
         updateProgress();
-        if (progressTimer) clearInterval(progressTimer);
-        progressTimer = setInterval(updateProgress, 900);
     } catch (error) {
         alert("启动失败，请检查本地 Flask 服务是否正常运行。");
     }
@@ -609,7 +613,10 @@ async function updateProgress() {
             `<span>当前 ID：${state.current_id || "无"}</span>`;
 
         const active = state.status === "running" || state.status === "paused";
-        if (active) seenActiveTask = true;
+        if (active) {
+            seenActiveTask = true;
+            if (!progressTimer) progressTimer = setInterval(updateProgress, 900);
+        }
         document.getElementById("startBtn").disabled = active;
         const retryBtn = document.getElementById("retryBtn");
         if (retryBtn) retryBtn.disabled = active;
@@ -1026,6 +1033,81 @@ def index():
         message=request.args.get("message", ""),
         query=request.args.get("q", "")
     )
+
+
+def sync_csrf_valid():
+    submitted = request.form.get("csrf_token", "")
+    expected = session.get("csrf_token", "")
+    return bool(expected) and secrets.compare_digest(
+        submitted.encode("utf-8"), expected.encode("utf-8")
+    )
+
+
+def render_sync(message="", preview=None, confirmation=None):
+    return render_template(
+        "bookmark_sync.html",
+        message=message,
+        preview=preview,
+        confirmation=confirmation,
+        csrf_token=get_csrf_token(),
+    )
+
+
+@app.get("/sync")
+def sync_home():
+    return render_sync(message=request.args.get("message", ""))
+
+
+SYNC_FORM_LIMIT = 16 * 1024 * 1024
+
+
+@app.post("/sync/preview")
+def sync_preview():
+    request.max_content_length = SYNC_FORM_LIMIT
+    if not sync_csrf_valid():
+        return render_sync("请求验证失败，请刷新后重试。"), 400
+
+    upload = request.files.get("report")
+    if not upload or not upload.filename:
+        return render_sync("请选择诊断报告。"), 400
+
+    try:
+        preview = analyze_report(json.load(upload.stream))
+    except (ValueError, RecursionError):
+        return render_sync("无法读取报告，请选择本项目生成的收藏诊断 JSON。"), 400
+
+    tweet_ids = preview["unique_tweet_ids"]
+    existing = get_bookmark_ids()
+    new_ids = [tweet_id for tweet_id in tweet_ids if tweet_id not in existing]
+    preview.update(
+        total=len(tweet_ids),
+        existing=len(tweet_ids) - len(new_ids),
+        new=len(new_ids),
+        samples=new_ids[:10],
+    )
+    confirmation = (
+        URLSafeSerializer(app.secret_key, salt="bookmark-sync-preview").dumps(new_ids)
+        if new_ids else None
+    )
+    return render_sync(preview=preview, confirmation=confirmation)
+
+
+@app.post("/sync/import")
+def sync_import():
+    request.max_content_length = SYNC_FORM_LIMIT
+    request.max_form_memory_size = SYNC_FORM_LIMIT
+    if not sync_csrf_valid():
+        return render_sync("请求验证失败，请刷新后重试。"), 400
+    try:
+        new_ids = URLSafeSerializer(app.secret_key, salt="bookmark-sync-preview").loads(
+            request.form.get("confirmation", "")
+        )
+    except BadData:
+        return render_sync("导入预览无效，请重新选择诊断报告。"), 400
+
+    added = import_remote_bookmarks(new_ids)
+    message = f"导入完成，新增 {added} 条，跳过已存在 {len(new_ids) - added} 条。"
+    return redirect(url_for("sync_home", message=message))
 
 
 @app.route("/trash")

@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>导入 X 收藏 · X 收藏管理器</title>
+    <style>
+        * { box-sizing: border-box; }
+        body { max-width: 760px; margin: 32px auto; padding: 0 16px; background: #f5f5f5;
+               color: #222; font: 16px/1.6 -apple-system, BlinkMacSystemFont, sans-serif; }
+        main { background: white; padding: clamp(16px, 4vw, 28px); border-radius: 16px; }
+        h1, h2 { line-height: 1.25; }
+        a { color: #1769aa; }
+        label, input, button { display: block; margin-top: 12px; }
+        input[type=file] { max-width: 100%; }
+        button { padding: 12px 18px; border: 0; border-radius: 24px; background: #111;
+                 color: white; font: inherit; cursor: pointer; }
+        code { overflow-wrap: anywhere; }
+        .notice { padding: 12px; background: #f0f5ff; border-radius: 10px; }
+        .warning { padding: 12px; background: #fff3df; border-radius: 10px; }
+    </style>
+</head>
+<body>
+<main>
+    <a href="{{ url_for('index') }}">← 返回我的收藏</a>
+    <h1>从 X 诊断报告导入</h1>
+    {% if message %}<p class="notice" role="status">{{ message }}</p>{% endif %}
+    <p>在项目根目录连接已登录 X 的 Chrome 调试会话后运行：</p>
+    <p><code>python scripts/diagnostics/bookmark_sync_diagnostic.py</code></p>
+    <form action="{{ url_for('sync_preview') }}" method="post" enctype="multipart/form-data">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <label for="report">选择生成的诊断 JSON</label>
+        <input id="report" name="report" type="file" accept=".json,application/json" required>
+        <button type="submit">预览导入</button>
+    </form>
+    {% if preview %}
+    <section aria-labelledby="preview-heading">
+        <h2 id="preview-heading">导入预览</h2>
+        {% if preview.status == "complete" %}
+        <p>已确认分页链完整。</p>
+        {% else %}
+        <p class="warning">采集未确认完整（<code>{{ preview.reason }}</code>）。仍可导入这次已确认读到的新增帖子。</p>
+        {% endif %}
+        <ul>
+            <li>已读 {{ preview.total }} 条</li>
+            <li>本地已有 {{ preview.existing }} 条</li>
+            <li>可新增 {{ preview.new }} 条</li>
+        </ul>
+        {% if confirmation %}
+        <p>新增预览（最多 10 条）：</p>
+        <ul>
+            {% for tweet_id in preview.samples %}
+            <li><a href="https://x.com/i/web/status/{{ tweet_id }}" target="_blank" rel="noopener noreferrer">{{ tweet_id }}</a></li>
+            {% endfor %}
+        </ul>
+        <form action="{{ url_for('sync_import') }}" method="post">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="confirmation" value="{{ confirmation }}">
+            <button type="submit">确认导入新增收藏</button>
+        </form>
+        {% endif %}
+    </section>
+    {% endif %}
+</main>
+</body>
+</html>
