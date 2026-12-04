@@ -1,0 +1,13 @@
+{% macro post_text(item, fallback) -%}
+<div class="post-text">
+    {%- if item.article_url -%}
+        <a href="{{ item.article_url }}" target="_blank" rel="noopener noreferrer">阅读 X Article ↗</a>
+    {%- endif -%}
+    {%- if item.text and (not item.article_url or item.article_url not in item.text) -%}
+        {%- if item.article_url %}<br>{% endif -%}
+        {{ item.text }}
+    {%- elif not item.article_url -%}
+        {{ fallback }}
+    {%- endif -%}
+</div>
+{%- endmacro %}
