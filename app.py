@@ -24,7 +24,7 @@ from itsdangerous import BadData, URLSafeSerializer
 
 from bookmark_media import IMAGE_SUFFIXES, cache_image, cached_image_name, media_directory
 from chrome_control import delete_bookmark as x_delete_bookmark, verify_bookmark_states
-from lan_access import install_lan_access, lan_details
+from lan_access import install_lan_access, is_local_request, lan_details
 from scripts.diagnostics.bookmark_sync_diagnostic import (
     CaptureBusy, analyze_report, bookmark_order_timestamp, collect_report, has_sync_overlap,
 )
@@ -41,6 +41,7 @@ from database import (
     get_tracked_x_bookmarks, archive_removed_x_bookmark,
     get_bookmark_categories, create_bookmark_category, rename_bookmark_category,
     delete_bookmark_category, assign_bookmark_category, get_bookmark_category_counts,
+    lan_password_required, set_lan_password_required,
 )
 
 load_dotenv()
@@ -81,7 +82,7 @@ app.config.update(
 
 LAN_ACCESS_PASSWORD = os.getenv("X_BOOKMARK_LAN_PASSWORD", "").strip()
 LISTEN_HOST = "0.0.0.0" if LAN_ACCESS_PASSWORD else "127.0.0.1"
-install_lan_access(app, LAN_ACCESS_PASSWORD)
+install_lan_access(app, LAN_ACCESS_PASSWORD, lan_password_required)
 
 init_db()
 
@@ -443,8 +444,15 @@ button:disabled { opacity: .45; cursor: not-allowed; }
     <p class="muted">把散落的收藏，变成自己的视觉化知识库。</p>
     <p><a href="/trash" style="color:#1769aa; text-decoration:none; font-size:14px;">打开回收站 ↗</a> · <a href="{{ url_for('sync_home') }}">同步 X 收藏</a></p>
     {% if phone_access %}
-    <details>
-        <summary>手机局域网访问</summary>
+    <details id="phone-access"{% if request.args.get('phone_access') == '1' %} open{% endif %}>
+        <summary>手机局域网访问 · {{ "需密码" if phone_access.password_required else "免密码" }}</summary>
+        <form method="post" action="{{ url_for('update_lan_password_requirement') }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button type="submit" name="require_password" value="{{ '0' if phone_access.password_required else '1' }}">
+                {{ "关闭密码验证" if phone_access.password_required else "开启密码验证" }}
+            </button>
+        </form>
+        <p class="muted">免密码时，同一 Wi-Fi 下能连到这台 Mac 的设备可以查看和操作收藏。</p>
         {% if phone_access.url %}
         <p>在同一 Wi-Fi 下用手机打开 <a href="{{ phone_access.url }}">{{ phone_access.url }}</a></p>
         <p>用户名 <code>{{ phone_access.username }}</code>，密码 <code>{{ phone_access.password }}</code></p>
@@ -1257,7 +1265,7 @@ def render_home(message="", query="", author="", category="", category_message="
         metadata=get_metadata_counts(),
         failed_bookmarks=failed_bookmarks,
         x_oauth_status=oauth_status(),
-        phone_access=lan_details(LAN_ACCESS_PASSWORD),
+        phone_access=lan_details(LAN_ACCESS_PASSWORD, lan_password_required),
         csrf_token=get_csrf_token()
     )
 
@@ -1272,6 +1280,20 @@ def index():
         category_message=request.args.get("category_message", ""),
         manage_categories=request.args.get("manage_categories") == "1",
     )
+
+
+@app.post("/settings/lan-password")
+def update_lan_password_requirement():
+    if not LAN_ACCESS_PASSWORD or not is_local_request():
+        abort(403)
+    if not form_csrf_valid():
+        abort(400)
+
+    require_password = request.form.get("require_password")
+    if require_password not in {"0", "1"}:
+        abort(400)
+    set_lan_password_required(require_password == "1")
+    return redirect(url_for("index", phone_access=1, _anchor="phone-access"), code=303)
 
 
 def parse_category_id(value):

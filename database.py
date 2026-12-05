@@ -20,10 +20,30 @@ def database_session():
         yield conn
 
 
+def lan_password_required():
+    with closing(get_connection()) as conn:
+        row = conn.execute("SELECT password_required FROM lan_access_settings WHERE id = 1").fetchone()
+        return row is None or bool(row["password_required"])
+
+
+def set_lan_password_required(required):
+    with database_session() as conn:
+        conn.execute("""
+            INSERT INTO lan_access_settings (id, password_required) VALUES (1, ?)
+            ON CONFLICT(id) DO UPDATE SET password_required = excluded.password_required
+        """, (int(required),))
+
+
 def init_db():
     init_deleted_db()
     with database_session() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS lan_access_settings (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                password_required INTEGER NOT NULL CHECK (password_required IN (0, 1))
+            )
+        """)
         conn.execute("""
             CREATE TABLE IF NOT EXISTS bookmark_categories (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,

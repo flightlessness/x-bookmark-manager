@@ -6,7 +6,7 @@
 
 - 安装依赖、创建 `.env` 和迁移数据库的步骤见 [README.md](README.md)。日常在仓库根目录激活 `.venv`，运行 `python -m flask --app app run --host 127.0.0.1 --port 8765`，然后打开 `http://127.0.0.1:8765`。
 - [requirements.txt](requirements.txt) 固定 Flask、Playwright、python-dotenv 和 requests 的版本，开发依赖记录来自 Python 3.15。SQLite 使用 Python 标准库。
-- [配置示例](.env.example) 中的 `FLASK_SECRET_KEY` 是启动所需的密钥，也用于 Flask 会话。X OAuth 的客户端 ID、回调地址及 Chrome 调试地址按需配置。设置 `X_BOOKMARK_LAN_PASSWORD` 后，桌面启动器和 `python app.py` 使用 `app.LISTEN_HOST` 启用手机访问。`lan_access.py` 对非本机请求检查同一 Wi-Fi 网段、当前 Wi-Fi 地址、访问密码及写请求来源。
+- [配置示例](.env.example) 中的 `FLASK_SECRET_KEY` 是启动所需的密钥，也用于 Flask 会话。X OAuth 的客户端 ID、回调地址及 Chrome 调试地址按需配置。设置 `X_BOOKMARK_LAN_PASSWORD` 后，桌面启动器和 `python app.py` 使用 `app.LISTEN_HOST` 启用手机访问。`lan_access.py` 对非本机请求检查同一 Wi-Fi 网段、当前 Wi-Fi 地址及写请求来源。局域网密码验证默认开启，Mac 本机首页可以切换，状态保存在 SQLite，并保留配置中的密码。
 - `app.py` 在导入时创建 Flask 应用并调用 `database.init_db()`，初始化收藏和回收站表。测试可以先导入 `database.py` 并设置临时 `DB_PATH`，再导入应用。
 
 ## 模块和调用关系

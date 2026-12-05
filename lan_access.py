@@ -50,7 +50,7 @@ def is_local_request():
         return False
 
 
-def lan_details(password):
+def lan_details(password, password_required):
     if not password or not is_local_request():
         return None
     interface = current_wifi()
@@ -58,10 +58,11 @@ def lan_details(password):
         "url": f"http://{interface.ip}:{request.environ['SERVER_PORT']}/" if interface else None,
         "username": LAN_USERNAME,
         "password": password,
+        "password_required": password_required(),
     }
 
 
-def install_lan_access(app, password):
+def install_lan_access(app, password, password_required):
     @app.before_request
     def authenticate():
         try:
@@ -79,16 +80,17 @@ def install_lan_access(app, password):
         if not interface or host != str(interface.ip) or client not in interface.network:
             return Response("请通过 Mac 当前的 Wi-Fi 地址从同一局域网访问。", 403)
 
-        auth = request.authorization
-        if (
-            not auth or auth.type != "basic"
-            or not secrets.compare_digest((auth.username or "").encode(), LAN_USERNAME.encode())
-            or not secrets.compare_digest((auth.password or "").encode(), password.encode())
-        ):
-            return Response(
-                "请使用 Mac 管理器首页里的手机访问账号和密码。", 401,
-                headers={"WWW-Authenticate": 'Basic realm="X Bookmark Manager", charset="UTF-8"'},
-            )
+        if password_required():
+            auth = request.authorization
+            if (
+                not auth or auth.type != "basic"
+                or not secrets.compare_digest((auth.username or "").encode(), LAN_USERNAME.encode())
+                or not secrets.compare_digest((auth.password or "").encode(), password.encode())
+            ):
+                return Response(
+                    "请使用 Mac 管理器首页里的手机访问账号和密码。", 401,
+                    headers={"WWW-Authenticate": 'Basic realm="X Bookmark Manager", charset="UTF-8"'},
+                )
 
         if request.method not in {"GET", "HEAD", "OPTIONS"}:
             origin = request.headers.get("Origin")
