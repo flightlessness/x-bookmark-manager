@@ -34,7 +34,8 @@ flowchart LR
 | [database.py](database.py) | 管理数据库位置、表和增量迁移。负责导入去重相关查询、元数据读写、取消收藏前的快照和本地恢复。 |
 | [chrome_control.py](chrome_control.py) | Playwright 连接本地 Chrome 调试端口，在新标签页里定位目标帖子、判断收藏状态、按需点击一次并等待确认。 |
 | [x_web.py](x_web.py) | 提供 X 浏览器操作共用的 `XWebError`。取消收藏由 `chrome_control.py` 执行。 |
-| [桌面启动器](scripts/desktop/launcher.py) | 启动和关闭本地 Flask、专用 Chrome 以及自动只读采集。 |
+| [桌面启动器](scripts/desktop/launcher.py) | 启动和关闭本地 Flask 及专用 Chrome，按需打开 X 登录页或启动只读采集。 |
+| [bookmark_media.py](bookmark_media.py) | 将补全时取得的 X CDN 封面和头像保存到本机，首页和回收站优先使用本地图片。 |
 | [lan_access.py](lan_access.py) | 检查手机同 Wi-Fi 访问、身份验证和写请求来源。 |
 | [bookmark_sync.py](scripts/legacy/bookmark_sync.py) | 较早的采集脚本。滚动 X 收藏页，递归提取和去重 Tweet ID，并在当前目录写入 `x_bookmark_ids.json`。 |
 | [bookmark_sync_diagnostic.py](scripts/diagnostics/bookmark_sync_diagnostic.py) | 按请求和响应游标验证收藏分页。跳转到 History 时合并分页链和 Bookmarks 标签中实际显示的帖子。 |
@@ -50,7 +51,9 @@ flowchart LR
 
 首页表单向 `POST /import-notes` 提交粘贴的文本。路由从普通链接或 Markdown 链接中匹配 `x.com` 和 `twitter.com` 帖子地址，提取数字 Tweet ID，按 ID 跳过重复项，记录本次匹配位置 `source_order`。SQLite 用 `tweet_id` 主键维持唯一性，并把新记录的元数据状态设为 `pending`。导入链接可离线完成。
 
-`GET /?q=...` 读取本地收藏，在 Python 中按正文、作者名、用户名、原帖地址和 Tweet ID 做不区分大小写的子串搜索。首页把已记录 X 收藏顺序的条目排在前面，其余条目沿用本地导入顺序。首页以卡片展示，Article 封面优先于一般媒体缩略图。数据库保存封面、头像和原帖等地址，图片由浏览器加载。现有表有 `category` 和 `tags` 字段，页面还没有分类或标签编辑入口。
+`GET /?q=...` 读取本地收藏，在 Python 中按正文、作者名、用户名、原帖地址和 Tweet ID 做不区分大小写的子串搜索，可与分类和博主筛选一起使用。首页把已记录 X 收藏顺序的条目排在前面，其余条目沿用本地导入顺序。首页以卡片展示，Article 封面优先于一般媒体缩略图。数据库保存封面、头像和原帖等地址，已缓存图片从本地加载。
+
+分类名称保存在 `bookmark_categories`，收藏通过可空的 `category_id` 关联分类。旧 `category` 文本在升级时转换成关联。`POST /categories` 管理本地分类，`POST /categories/move` 移动单条或多条收藏。删除分类将相关收藏置为未分类。回收站恢复会保留仍存在的原分类。
 
 ### 补全帖子信息
 
@@ -71,7 +74,7 @@ flowchart LR
 
 采集脚本通过已登录的 Chrome 打开 X 收藏页、滚动并观察网页发出的请求。首页链接打开 `GET /sync`。`POST /sync/start` 在后台采集并去重写入新增 ID，`GET /sync/status` 提供进度和结果，同一个 Chrome 调试地址同一时间只执行一轮采集。也可以从命令行生成诊断 JSON，通过 `POST /sync/preview` 预览，再经 `POST /sync/import` 确认新增。部分采集也能导入已读到的新增内容。
 
-诊断脚本从首屏开始对齐请求游标和响应底部游标，识别 `Bookmarks` 和 `BookmarkTimeline`。新版 History 首屏可从文档内嵌的分页响应取得。独立运行诊断脚本时如需改端口，请通过进程环境变量设置 `X_BOOKMARK_CDP_URL`。`complete` 要求明确的 Bottom 终止指令、终止页没有后续游标、链路没有未恢复的请求错误或链外响应。浏览器发生网络错误后，同一游标后续返回的有效分页可以补足这一页。连续两次读到同一列表、均停在重复游标的空白页，且各自页面显示的末尾与分页吻合时，报告 `probable_end`。其他未验明的结尾保留 `incomplete`。报告预览和写入时都会按采集时间排除较早报告中的已取消收藏。
+诊断脚本从首屏开始对齐请求游标和响应底部游标，识别 `Bookmarks` 和 `BookmarkTimeline`。新版 History 首屏可从文档内嵌响应取得。脚本优先在当前 X 页面沿已有请求的游标直接读后续分页，接口变化时沿用浏览器滚动采集。独立运行诊断脚本时如需改端口，请通过进程环境变量设置 `X_BOOKMARK_CDP_URL`。`complete` 要求明确的 Bottom 终止指令、终止页没有后续游标、链路没有未恢复的请求错误或链外响应。浏览器发生网络错误后，同一游标后续返回的有效分页可以补足这一页。重复游标空白页需要两次读到相同有序列表才标为 `probable_end`。滚动采集还需要页面显示的末尾与分页吻合。其他未验明的结尾保留 `incomplete`。报告预览和写入时都会按采集时间排除较早报告中的已取消收藏。
 
 网页默认使用增量同步。在可验证的分页前缀中读到与上次连续同序的 12 条收藏后结束，报告 `incremental`。首次同步、未遇到可靠重合或手动选择「全量核对」时继续读取。网页把可供下轮匹配的收藏顺序保存在 SQLite 的 `x_bookmark_sync_state`。
 

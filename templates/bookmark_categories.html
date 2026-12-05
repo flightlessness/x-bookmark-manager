@@ -1,0 +1,47 @@
+{% macro category_options(categories, current=0) -%}
+    <option value="uncategorized"{% if current is none %} selected{% endif %}>未分类</option>
+    {% for folder in categories %}
+    <option value="{{ folder.id }}"{% if current == folder.id %} selected{% endif %}>{{ folder.name }}</option>
+    {% endfor %}
+{%- endmacro %}
+
+{% macro category_view_fields() -%}
+    <input type="hidden" name="q" value="{{ query }}">
+    {% if selected_author %}<input type="hidden" name="author" value="{{ selected_author.key }}">{% endif %}
+    {% if selected_category %}<input type="hidden" name="category" value="{{ selected_category }}">{% endif %}
+{%- endmacro %}
+
+{% macro category_navigation() -%}
+{% set author = selected_author.key if selected_author else none %}
+<nav class="category-tabs" aria-label="收藏分类">
+    <a href="{{ url_for('index', q=query or none, author=author, _anchor='my-bookmarks') }}"{% if not selected_category %} aria-current="page"{% endif %}>全部</a>
+    <a href="{{ url_for('index', q=query or none, author=author, category='uncategorized', _anchor='my-bookmarks') }}"{% if selected_category == 'uncategorized' %} aria-current="page"{% endif %}>
+        未分类 <span data-category-count="uncategorized">{{ category_counts[none] }}</span>
+    </a>
+    {% for folder in categories %}
+    <a href="{{ url_for('index', q=query or none, author=author, category=folder.id, _anchor='my-bookmarks') }}"{% if selected_category == folder.id|string %} aria-current="page"{% endif %}>
+        {{ folder.name }} <span data-category-count="{{ folder.id }}">{{ category_counts[folder.id] }}</span>
+    </a>
+    {% endfor %}
+</nav>
+<details class="category-manager"{% if manage_categories %} open{% endif %}>
+    <summary>管理分类</summary>
+    <form class="category-form" action="{{ url_for('manage_bookmark_categories') }}" method="post">
+        {{ category_view_fields() }}
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="text" name="name" aria-label="新分类名称" placeholder="新分类名称" maxlength="80" required>
+        <button type="submit" name="action" value="create">新建分类</button>
+    </form>
+    {% for folder in categories %}
+    <form class="category-form" action="{{ url_for('manage_bookmark_categories') }}" method="post">
+        {{ category_view_fields() }}
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="category_id" value="{{ folder.id }}">
+        <input type="text" name="name" aria-label="{{ folder.name }}的分类名称" value="{{ folder.name }}" maxlength="80" required>
+        <button class="secondary" type="submit" name="action" value="rename">改名</button>
+        <button class="secondary" type="submit" name="action" value="delete" formnovalidate disabled
+                data-confirm="删除此分类？其中的收藏会移到「未分类」。">删除分类</button>
+    </form>
+    {% endfor %}
+</details>
+{%- endmacro %}

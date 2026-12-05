@@ -4,22 +4,25 @@ import json
 import base64
 import hashlib
 import secrets
+import sqlite3
 import threading
 import time
 from collections import Counter, defaultdict
 from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.parse import urlencode
 
 import requests
 from flask import (
-    Flask, redirect, render_template, render_template_string, request, session,
-    jsonify, url_for, Response
+    Flask, abort, redirect, render_template, render_template_string, request, session,
+    jsonify, send_from_directory, url_for, Response
 )
 from dotenv import load_dotenv
 from itsdangerous import BadData, URLSafeSerializer
 
+from bookmark_media import IMAGE_SUFFIXES, cache_image, cached_image_name, media_directory
 from chrome_control import delete_bookmark as x_delete_bookmark, verify_bookmark_states
 from lan_access import install_lan_access, lan_details
 from scripts.diagnostics.bookmark_sync_diagnostic import (
@@ -36,6 +39,8 @@ from database import (
     get_deleted_bookmarks, restore_deleted_bookmark,
     get_bookmark_ids, get_x_bookmark_sync_head, get_remote_import_blocklist, import_remote_bookmarks,
     get_tracked_x_bookmarks, archive_removed_x_bookmark,
+    get_bookmark_categories, create_bookmark_category, rename_bookmark_category,
+    delete_bookmark_category, assign_bookmark_category, get_bookmark_category_counts,
 )
 
 load_dotenv()
@@ -84,6 +89,8 @@ init_db()
 fetch_lock = threading.Lock()
 fetch_resume_event = threading.Event()
 fetch_resume_event.set()
+ACTIVE_FETCH_STATUSES = {"running", "paused", "stopping"}
+queued_sync_metadata = set()
 fetch_state = {
     "status": "idle",
     "retry": False,
@@ -158,7 +165,7 @@ def fetch_one_metadata(item):
             media_type = "photo"
 
     update_data = {
-        "text": status.get("text", ""),
+        "text": status.get("text") or item.get("text") or article.get("preview_text") or "",
         "author_id": author.get("id", ""),
         "author_name": author.get("name", ""),
         "author_username": author.get("screen_name", ""),
@@ -181,6 +188,8 @@ def fetch_one_metadata(item):
         update_data["article_cover_url"] = article_cover_url
 
     update_metadata(tweet_id, update_data)
+    cache_image(article_cover_url or thumbnail_url)
+    cache_image(update_data["author_avatar"])
 
 
 def fetch_worker(candidate_items):
@@ -225,16 +234,52 @@ def fetch_worker(candidate_items):
             fetch_state["current_id"] = ""
             fetch_state["finished_at"] = time.time()
             fetch_state["message"] = f"任务异常：{str(exc)[:200]}"
+    finally:
+        with fetch_lock:
+            start_queued_metadata()
+
+
+def start_metadata_task(candidates, retry=False):
+    """Start a task while the caller holds fetch_lock."""
+    fetch_state.update(
+        status="running", retry=retry, total=len(candidates), processed=0, success=0,
+        failed=0, current_id="", message="任务已启动，正在准备获取...",
+        started_at=time.time(), finished_at=None,
+    )
+    fetch_resume_event.set()
+    try:
+        threading.Thread(
+            target=fetch_worker, args=(candidates,), name="bookmark-metadata", daemon=True,
+        ).start()
+    except RuntimeError:
+        app.logger.exception("无法启动帖子信息获取任务")
+        fetch_state.update(status="error", message="无法启动获取任务，请稍后重试。", finished_at=time.time())
+        return False
+    return True
+
+
+def start_queued_metadata():
+    if not queued_sync_metadata or fetch_state["status"] in ACTIVE_FETCH_STATUSES:
+        return
+    candidates = [
+        item for item in get_fetch_candidates() if item["tweet_id"] in queued_sync_metadata
+    ]
+    queued_sync_metadata.clear()
+    if candidates:
+        start_metadata_task(candidates)
 
 
 HTML = """
 {% from 'post_text.html' import post_text -%}
+{% from 'x_post_links.html' import x_post_attrs, x_post_web_fallback with context -%}
+{% from 'bookmark_categories.html' import category_navigation, category_options, category_view_fields with context -%}
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>X 收藏管理器</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='bookmark-dialog.css') }}">
 <style>
 * { box-sizing: border-box; }
 body {
@@ -268,14 +313,14 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .stats { display: flex; flex-wrap: wrap; gap: 18px; color: #666; font-size: 13px; margin: 12px 0; }
 .grid {
     display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr));
-    gap: 17px; margin-top: 20px;
+    align-items: start; gap: 17px; margin-top: 20px;
 }
 .card {
     background: white; border: 1px solid #eee; border-radius: 14px;
     overflow: hidden; min-width: 0; transition: box-shadow .2s;
 }
 .card:hover { box-shadow: 0 5px 20px #00000012; }
-.cover { width: 100%; height: 210px; object-fit: cover; display: block; background: #eee; }
+.cover { width: 100%; height: auto; display: block; background: #eee; }
 .no-cover {
     height: 150px; display: flex; align-items: center; justify-content: center;
     color: #999; background: #f0f0f0; font-size: 14px;
@@ -302,8 +347,26 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .author-filter { display: flex; align-items: center; gap: 8px; margin: 14px 0; }
 .author-filter select { flex: 1; min-width: 0; }
 .author-filter button, .bulk-tools button { margin: 0; }
-.bulk-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 14px 0; }
+.bulk-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 14px 0; padding: 8px; }
+.bulk-tools.has-selection {
+    position: sticky; top: 0; z-index: 2; background: white;
+    border-radius: 12px; box-shadow: 0 3px 14px #0002;
+}
 .bulk-tools button.danger { background: #a32626; }
+.category-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin: 15px 0 10px; }
+.category-tabs a {
+    max-width: 100%; padding: 7px 12px; border-radius: 18px; background: #f0f0f0;
+    color: #333; font-size: 13px; text-decoration: none; overflow-wrap: anywhere;
+}
+.category-tabs a[aria-current="page"] { background: #111; color: white; }
+.category-tabs span { opacity: .75; }
+.category-manager { margin: 0 0 14px; }
+.category-manager summary, .card-category summary { color: #1769aa; font-size: 13px; cursor: pointer; overflow-wrap: anywhere; }
+.category-form { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
+.category-form input[type="text"], .category-form select { min-width: 0; padding: 8px; }
+.category-form button { margin: 0; flex-shrink: 0; padding: 8px 11px; font-size: 13px; }
+.card-category { margin-top: 12px; }
+.category-move { margin: 0; max-width: 100%; }
 .select-card { display: flex; align-items: center; gap: 7px; padding: 9px 12px; font-size: 13px; }
 .progress-track {
     height: 13px; background: #ececec; border-radius: 99px;
@@ -330,6 +393,8 @@ button:disabled { opacity: .45; cursor: not-allowed; }
         grid-template-columns: repeat(2, minmax(0, 1fr));
         gap: 12px;
     }
+
+    .card.landscape-cover { grid-column: 1 / -1; }
 
     button {
         min-height: 42px;
@@ -441,12 +506,15 @@ button:disabled { opacity: .45; cursor: not-allowed; }
     {% for item in failed_bookmarks %}
     <div style="padding:14px 0; border-bottom:1px solid #eee;">
         <div style="font-weight:600; margin-bottom:6px;">Tweet ID：{{ item.tweet_id }}</div>
+        <div class="muted" style="font-size:13px; margin-bottom:6px;">
+            最近失败：{% if item.metadata_failed_at %}<time datetime="{{ item.metadata_failed_at }}">{{ item.metadata_failed_at | local_datetime }}</time>{% else %}时间未记录{% endif %}
+        </div>
         <div style="font-size:13px; color:#b45309; margin-bottom:8px; overflow-wrap:anywhere;">
             失败原因：{{ item.metadata_error or '未知错误' }}
         </div>
         <div style="display:flex; flex-wrap:wrap; gap:14px; align-items:center;">
-            <a href="https://x.com/i/web/status/{{ item.tweet_id }}" target="_blank" rel="noopener noreferrer"
-               style="color:#1769aa; font-size:13px;">打开原帖 ↗</a>
+            <a {{ x_post_attrs(item) }} style="color:#1769aa; font-size:13px;">打开原帖 ↗</a>
+            {{ x_post_web_fallback(item) }}
             <form action="/retry-one" method="post" style="margin:0;">
                 <input type="hidden" name="tweet_id" value="{{ item.tweet_id }}">
                 <button type="submit" style="margin:0; padding:7px 13px; font-size:12px;">重试这条</button>
@@ -472,20 +540,24 @@ button:disabled { opacity: .45; cursor: not-allowed; }
     </form>
 </div>
 
-<div class="panel">
+<div class="panel" id="my-bookmarks">
     <div class="topline">
         <h2>我的收藏</h2>
         <span class="muted small" id="visible-bookmark-count">{{ bookmarks|length }} 条显示结果</span>
     </div>
+    {% if category_message %}<div class="notice" role="status">{{ category_message }}</div>{% endif %}
     <form action="/" method="get">
         {% if selected_author %}<input type="hidden" name="author" value="{{ selected_author.key }}">{% endif %}
+        {% if selected_category %}<input type="hidden" name="category" value="{{ selected_category }}">{% endif %}
         <input type="text" name="q" value="{{ query }}"
             placeholder="搜索正文、作者、用户名或 Tweet ID...">
         <button type="submit">搜索</button>
     </form>
+    {{ category_navigation() }}
     {% if authors %}
     <form class="author-filter" action="/" method="get">
         <input type="hidden" name="q" value="{{ query }}">
+        {% if selected_category %}<input type="hidden" name="category" value="{{ selected_category }}">{% endif %}
         <label for="author-filter">博主</label>
         <select name="author" id="author-filter">
             <option value="">全部博主</option>
@@ -497,24 +569,31 @@ button:disabled { opacity: .45; cursor: not-allowed; }
     </form>
     {% endif %}
     {% if bookmarks %}
-    {% if selected_author %}
-    <div class="bulk-tools" id="bulk-tools" data-author="{{ selected_author.label }}"
-         data-url="{{ url_for('delete_bookmark_route') }}" data-csrf="{{ csrf_token }}">
+    <div class="bulk-tools" id="bulk-tools" data-author="{{ selected_author.label if selected_author else '' }}"
+         data-category="{{ selected_category }}" data-url="{{ url_for('delete_bookmark_route') }}" data-csrf="{{ csrf_token }}">
         <label><input id="select-all-bookmarks" type="checkbox"> 全选筛选结果</label>
+        {% if categories %}
+        <form id="move-bookmarks-form" class="category-form category-move" action="{{ url_for('move_bookmarks_to_category') }}" method="post">
+            {{ category_view_fields() }}
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <select name="destination" aria-label="批量移动到分类" required>
+                <option value="" selected disabled>选择目标分类</option>
+                {{ category_options(categories) }}
+            </select>
+            <button class="secondary" id="move-selected" type="submit" disabled>移动选中项</button>
+        </form>
+        {% endif %}
         <button class="danger" id="bulk-delete" type="button" disabled>取消选中的收藏</button>
         <span id="bulk-status" role="status"></span>
     </div>
     <ul id="bulk-errors" hidden></ul>
-    {% endif %}
     <div class="grid">
         {% for item in bookmarks %}
-        <article class="card">
-            {% if selected_author %}
-            <label class="select-card"><input type="checkbox" class="select-bookmark" value="{{ item.tweet_id }}"> 选中此帖</label>
-            {% endif %}
+        <article class="card" data-bookmark-id="{{ item.tweet_id }}" data-category="{{ item.category_id or 'uncategorized' }}">
+            <label class="select-card"><input type="checkbox" class="select-bookmark" value="{{ item.tweet_id }}"{% if categories %} name="tweet_id" form="move-bookmarks-form"{% endif %}> 选中此帖</label>
             {% if item.article_cover_url or item.thumbnail_url %}
-                <a href="https://x.com/i/web/status/{{ item.tweet_id }}" target="_blank" rel="noopener noreferrer">
-                    <img class="cover" src="{{ item.article_cover_url or item.thumbnail_url }}" alt="Post 封面" loading="lazy">
+                <a {{ x_post_attrs(item) }}>
+                    <img class="cover" src="{{ (item.article_cover_url or item.thumbnail_url) | local_image }}" alt="Post 封面" loading="lazy">
                 </a>
             {% else %}
                 <div class="no-cover">
@@ -526,7 +605,7 @@ button:disabled { opacity: .45; cursor: not-allowed; }
             <div class="card-body">
                 <div class="author">
                     {% if item.author_avatar %}
-                        <img class="avatar" src="{{ item.author_avatar }}" alt="作者头像" loading="lazy">
+                        <img class="avatar" src="{{ item.author_avatar | local_image }}" alt="作者头像" loading="lazy">
                     {% else %}<div class="avatar"></div>{% endif %}
                     <div class="author-info">
                         <div class="author-name">{{ item.author_name or '未知作者' }}</div>
@@ -542,8 +621,23 @@ button:disabled { opacity: .45; cursor: not-allowed; }
                 </div>
                 {% endif %}
                 {{ post_text(item, "尚未获取 Post 正文，点击下方链接查看原帖。") }}
+                {% if categories %}
+                <details class="card-category">
+                    <summary>分类 · {{ category_names.get(item.category_id, '未分类') }}</summary>
+                    <form class="category-form" action="{{ url_for('move_bookmarks_to_category') }}" method="post">
+                        {{ category_view_fields() }}
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                        <input type="hidden" name="tweet_id" value="{{ item.tweet_id }}">
+                        <select name="destination" aria-label="移动此帖到分类">
+                            {{ category_options(categories, item.category_id) }}
+                        </select>
+                        <button class="secondary" type="submit">移动</button>
+                    </form>
+                </details>
+                {% endif %}
                 <div class="card-footer">
-                    <a href="https://x.com/i/web/status/{{ item.tweet_id }}" target="_blank" rel="noopener noreferrer">在 X 查看原帖 ↗</a>
+                    <a {{ x_post_attrs(item) }}>在 X 查看原帖 ↗</a>
+                    {{ x_post_web_fallback(item) }}
                     <span class="small">
                         {% if item.media_type == 'video' %}视频
                         {% elif item.media_type == 'photo' %}图片
@@ -551,7 +645,7 @@ button:disabled { opacity: .45; cursor: not-allowed; }
                         {% else %}#{{ item.source_order or item.tweet_id }}{% endif %}
                     </span>
                     <form action="/delete-bookmark" method="post"
-                          onsubmit="return confirm('确定要从 X 取消收藏这条帖子吗？此操作会同步影响你的 X 账号。');"
+                          data-confirm="确定要从 X 取消收藏这条帖子吗？此操作会同步影响你的 X 账号。"
                           style="margin:0; flex-shrink:0;">
                         <input type="hidden" name="tweet_id"
                                value="{{ item.tweet_id }}">
@@ -559,7 +653,8 @@ button:disabled { opacity: .45; cursor: not-allowed; }
                                value="{{ csrf_token }}">
                         <input type="hidden" name="q" value="{{ query }}">
                         {% if selected_author %}<input type="hidden" name="author" value="{{ selected_author.key }}">{% endif %}
-                        <button type="submit"
+                        {% if selected_category %}<input type="hidden" name="category" value="{{ selected_category }}">{% endif %}
+                        <button type="submit" disabled
                                 style="background:#a32626; margin:0; padding:7px 12px; font-size:12px;">
                             取消收藏
                         </button>
@@ -569,95 +664,16 @@ button:disabled { opacity: .45; cursor: not-allowed; }
         </article>
         {% endfor %}
     </div>
-    {% else %}<p class="muted">没有找到收藏。</p>{% endif %}
+    {% endif %}
+    <p id="empty-bookmarks" class="muted"{% if bookmarks %} hidden{% endif %}>没有找到收藏。</p>
 </div>
 
+{% include 'bookmark_dialog.html' %}
+<script src="{{ url_for('static', filename='bookmark-bulk.js') }}"></script>
 <script>
 let progressTimer = null;
 let seenActiveTask = false;
 let finishedRefreshDone = false;
-let bulkDeleteRunning = false;
-
-const bulkTools = document.getElementById("bulk-tools");
-if (bulkTools) {
-    const selectAll = document.getElementById("select-all-bookmarks");
-    const bulkDelete = document.getElementById("bulk-delete");
-    const bulkStatus = document.getElementById("bulk-status");
-    const bulkErrors = document.getElementById("bulk-errors");
-    const choices = () => Array.from(document.querySelectorAll(".select-bookmark"));
-
-    function updateSelection() {
-        const cards = choices();
-        const selected = cards.filter(input => input.checked).length;
-        selectAll.checked = selected > 0 && selected === cards.length;
-        selectAll.indeterminate = selected > 0 && selected < cards.length;
-        selectAll.disabled = bulkDeleteRunning || cards.length === 0;
-        bulkDelete.disabled = bulkDeleteRunning || selected === 0;
-        bulkDelete.textContent = selected ? `取消选中的收藏（${selected}）` : "取消选中的收藏";
-    }
-
-    choices().forEach(input => input.addEventListener("change", updateSelection));
-    selectAll.addEventListener("change", () => {
-        choices().forEach(input => { input.checked = selectAll.checked; });
-        updateSelection();
-    });
-    updateSelection();
-
-    bulkDelete.addEventListener("click", async () => {
-        const selected = choices().filter(input => input.checked);
-        if (!selected.length || !window.confirm(
-            `从 X 取消 ${bulkTools.dataset.author} 的 ${selected.length} 条选中收藏？`
-        )) return;
-
-        bulkDeleteRunning = true;
-        const singleButtons = document.querySelectorAll(".card-footer form button");
-        singleButtons.forEach(button => { button.disabled = true; });
-        choices().forEach(input => { input.disabled = true; });
-        bulkErrors.replaceChildren();
-        bulkErrors.hidden = true;
-        updateSelection();
-        let removed = 0;
-        let skipped = 0;
-        let attempted = 0;
-        let stopped = false;
-
-        try {
-            for (const input of selected) {
-                attempted++;
-                bulkStatus.textContent = `正在处理 ${attempted} / ${selected.length}，请保持此页打开。`;
-                const response = await fetch(bulkTools.dataset.url, {
-                    method: "POST",
-                    headers: {Accept: "application/json"},
-                    body: new URLSearchParams({tweet_id: input.value, csrf_token: bulkTools.dataset.csrf}),
-                });
-                const result = await response.json();
-                if (response.ok || response.status === 404) {
-                    if (response.ok) removed++;
-                    else skipped++;
-                    input.closest(".card").remove();
-                    continue;
-                }
-                throw new Error(`帖子 ${input.value} · ${result.message}`);
-            }
-        } catch (error) {
-            stopped = true;
-            const item = document.createElement("li");
-            item.textContent = error.message;
-            bulkErrors.append(item);
-            bulkErrors.hidden = false;
-        } finally {
-            bulkDeleteRunning = false;
-            singleButtons.forEach(button => { button.disabled = false; });
-            choices().forEach(input => { input.disabled = false; });
-            const remaining = selected.length - attempted;
-            const outcome = stopped ? "批量取消已停止，1 条失败或待确认。" : "批量取消完成。";
-            bulkStatus.textContent = `${outcome}成功 ${removed} 条，已不在本地 ${skipped} 条，未执行 ${remaining} 条。`;
-            document.getElementById("visible-bookmark-count").textContent = `${choices().length} 条显示结果`;
-            updateSelection();
-        }
-    });
-}
-
 async function postAction(url, data = {}) {
     const response = await fetch(url, {
         method: "POST",
@@ -671,14 +687,14 @@ async function startFetch(retry) {
     try {
         const result = await postAction("/start-fetch", {retry});
         if (!result.ok) {
-            alert(result.message || "无法启动任务");
+            await showBookmarkDialog(result.message || "无法启动任务", false);
             return;
         }
         seenActiveTask = true;
         finishedRefreshDone = false;
         updateProgress();
     } catch (error) {
-        alert("启动失败，请检查本地 Flask 服务是否正常运行。");
+        await showBookmarkDialog("启动失败，请检查本地 Flask 服务是否正常运行。", false);
     }
 }
 
@@ -690,6 +706,17 @@ async function pauseFetch() {
 async function resumeFetch() {
     await postAction("/resume-fetch");
     updateProgress();
+}
+
+function refreshAfterMetadata() {
+    if (bookmarkFormSubmitting) return;
+    if (bookmarkDialogPending) {
+        bookmarkDialog.addEventListener("close", () => setTimeout(refreshAfterMetadata, 0), {once: true});
+    } else if (bulkActionRunning) {
+        setTimeout(refreshAfterMetadata, 900);
+    } else {
+        location.reload();
+    }
 }
 
 async function updateProgress() {
@@ -727,10 +754,7 @@ async function updateProgress() {
                 && seenActiveTask && !finishedRefreshDone) {
                 // 任务结束后刷新一次，让卡片和失败列表同步最新数据库内容。
                 finishedRefreshDone = true;
-                setTimeout(() => {
-                    if (bulkDeleteRunning) finishedRefreshDone = false;
-                    else location.reload();
-                }, 900);
+                setTimeout(refreshAfterMetadata, 900);
             }
         }
     } catch (error) {
@@ -740,6 +764,7 @@ async function updateProgress() {
 
 updateProgress();
 </script>
+{% include 'cover_layout.html' %}
 </body>
 </html>
 """
@@ -748,12 +773,14 @@ updateProgress();
 
 TRASH_HTML = """
 {% from 'post_text.html' import post_text -%}
+{% from 'x_post_links.html' import x_post_attrs, x_post_web_fallback with context -%}
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>回收站 - X 收藏管理器</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='bookmark-dialog.css') }}">
 <style>
 * { box-sizing: border-box; }
 body {
@@ -777,6 +804,7 @@ h1 { margin-top: 0; }
 .grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(270px, 1fr));
+    align-items: start;
     gap: 17px;
     margin-top: 20px;
 }
@@ -789,8 +817,7 @@ h1 { margin-top: 0; }
 }
 .cover {
     width: 100%;
-    height: 210px;
-    object-fit: cover;
+    height: auto;
     display: block;
     background: #eee;
 }
@@ -900,6 +927,8 @@ button:disabled { opacity: .45; cursor: not-allowed; }
         gap: 12px;
     }
 
+    .card.landscape-cover { grid-column: 1 / -1; }
+
     button {
         min-height: 42px;
     }
@@ -962,9 +991,8 @@ button:disabled { opacity: .45; cursor: not-allowed; }
         <article class="card">
 
             {% if item.article_cover_url or item.thumbnail_url %}
-            <a href="https://x.com/i/web/status/{{ item.tweet_id }}"
-               target="_blank" rel="noopener noreferrer">
-                <img class="cover" src="{{ item.article_cover_url or item.thumbnail_url }}"
+            <a {{ x_post_attrs(item) }}>
+                <img class="cover" src="{{ (item.article_cover_url or item.thumbnail_url) | local_image }}"
                      alt="Post 封面" loading="lazy">
             </a>
             {% else %}
@@ -974,7 +1002,7 @@ button:disabled { opacity: .45; cursor: not-allowed; }
             <div class="card-body">
                 <div class="author">
                     {% if item.author_avatar %}
-                    <img class="avatar" src="{{ item.author_avatar }}"
+                    <img class="avatar" src="{{ item.author_avatar | local_image }}"
                          alt="作者头像" loading="lazy">
                     {% else %}
                     <div class="avatar"></div>
@@ -1029,20 +1057,20 @@ button:disabled { opacity: .45; cursor: not-allowed; }
                 </div>
 
                 <div class="actions">
-                    <a href="https://x.com/i/web/status/{{ item.tweet_id }}"
-                       target="_blank" rel="noopener noreferrer">
+                    <a {{ x_post_attrs(item) }}>
                         在 X 查看原帖 ↗
                     </a>
+                    {{ x_post_web_fallback(item) }}
 
                     {% if item.x_sync_status != 'restored' %}
                     <form action="/restore-bookmark" method="post"
                           style="margin:0;"
-                          onsubmit="return confirm('确定将这条记录恢复到本地收藏库吗？这不会重新收藏 X。');">
+                          data-confirm="确定将这条记录恢复到本地收藏库吗？">
                         <input type="hidden" name="tweet_id"
                                value="{{ item.tweet_id }}">
                         <input type="hidden" name="csrf_token"
                                value="{{ csrf_token }}">
-                        <button type="submit">恢复到本地</button>
+                        <button type="submit" disabled>恢复到本地</button>
                     </form>
                     {% else %}
                     <span class="status restored">已在本地收藏库</span>
@@ -1057,6 +1085,8 @@ button:disabled { opacity: .45; cursor: not-allowed; }
     {% endif %}
 </div>
 
+{% include 'bookmark_dialog.html' %}
+{% include 'cover_layout.html' %}
 </body>
 </html>
 """
@@ -1134,12 +1164,70 @@ def oauth_status():
         return "unknown"
 
 
-def render_home(message="", query="", author=""):
+@app.template_filter("local_datetime")
+def format_local_datetime(value):
+    return datetime.fromisoformat(value).astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
+
+
+@app.template_filter("local_image")
+def local_image(url):
+    name = cached_image_name(url)
+    return url_for("bookmark_image", name=name) if name else url
+
+
+@app.template_global()
+def x_post_web_url(item):
+    tweet_id = str(item["tweet_id"])
+    if not re.fullmatch(r"[0-9]+", tweet_id):
+        return "#"
+
+    username = (item.get("author_username") or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_]{1,15}", username):
+        original = re.match(
+            r"https?://(?:(?:www|mobile)\.)?(?:x\.com|twitter\.com)"
+            r"/([A-Za-z0-9_]{1,15})/status/([0-9]+)(?:[/?#]|$)",
+            item.get("url") or "",
+            re.IGNORECASE,
+        )
+        username = original[1] if original and original[2] == tweet_id else ""
+    path = f"{username}/status" if username and username.lower() != "i" else "i/web/status"
+    return f"https://x.com/{path}/{tweet_id}"
+
+
+@app.get("/bookmark-media/<name>")
+def bookmark_image(name):
+    stem, dot, suffix = name.partition(".")
+    if not re.fullmatch(r"[0-9a-f]{64}", stem) or dot + suffix not in IMAGE_SUFFIXES.values():
+        abort(404)
+    response = send_from_directory(media_directory(), name, max_age=86400)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.cache_control.private = True
+    response.cache_control.public = False
+    return response
+
+
+def render_home(message="", query="", author="", category="", category_message="", manage_categories=False):
     all_bookmarks = get_all_bookmarks()
     groups = bookmark_author_groups(all_bookmarks)
     authors = sorted(groups.values(), key=lambda group: (-len(group["bookmarks"]), group["label"].casefold()))
     selected_author = groups.get(author)
     visible_bookmarks = selected_author["bookmarks"] if selected_author else all_bookmarks
+    categories = get_bookmark_categories()
+    category_names = {folder["id"]: folder["name"] for folder in categories}
+    category_counts = Counter(item["category_id"] for item in all_bookmarks)
+    if category == "uncategorized":
+        visible_bookmarks = [item for item in visible_bookmarks if item["category_id"] is None]
+    else:
+        selected_id = parse_category_id(category)
+        if selected_id in category_names:
+            visible_bookmarks = [item for item in visible_bookmarks if item["category_id"] == selected_id]
+        else:
+            category = ""
+    failed_bookmarks = sorted(
+        (item for item in all_bookmarks if item["metadata_status"] == "error"),
+        key=lambda item: item["metadata_failed_at"] or "",
+        reverse=True,
+    )
 
     if query:
         q = query.lower().strip()
@@ -1158,13 +1246,16 @@ def render_home(message="", query="", author=""):
         bookmarks=visible_bookmarks,
         authors=authors,
         selected_author=selected_author,
+        categories=categories,
+        category_names=category_names,
+        category_counts=category_counts,
+        selected_category=category,
+        category_message=category_message,
+        manage_categories=manage_categories,
         message=message,
         query=query,
         metadata=get_metadata_counts(),
-        failed_bookmarks=[
-            item for item in all_bookmarks
-            if item.get("metadata_status") == "error"
-        ],
+        failed_bookmarks=failed_bookmarks,
         x_oauth_status=oauth_status(),
         phone_access=lan_details(LAN_ACCESS_PASSWORD),
         csrf_token=get_csrf_token()
@@ -1177,7 +1268,82 @@ def index():
         message=request.args.get("message", ""),
         query=request.args.get("q", ""),
         author=request.args.get("author", ""),
+        category=request.args.get("category", ""),
+        category_message=request.args.get("category_message", ""),
+        manage_categories=request.args.get("manage_categories") == "1",
     )
+
+
+def parse_category_id(value):
+    return int(value) if re.fullmatch(r"[1-9][0-9]{0,17}", value) else None
+
+
+def category_redirect(message, *, manage=False):
+    return redirect(url_for(
+        "index", q=request.form.get("q") or None, author=request.form.get("author") or None,
+        category=request.form.get("category") or None, category_message=message,
+        manage_categories=1 if manage else None, _anchor="my-bookmarks",
+    ), code=303)
+
+
+@app.post("/categories")
+def manage_bookmark_categories():
+    if not form_csrf_valid():
+        return category_redirect("请求验证失败，请刷新页面后重试。", manage=True)
+    action = request.form.get("action")
+    category_id = parse_category_id(request.form.get("category_id", ""))
+    if action == "delete":
+        removed = category_id is not None and delete_bookmark_category(category_id)
+        message = "分类已删除，其中的收藏已移到「未分类」。" if removed else "找不到这个分类。"
+        return category_redirect(message, manage=True)
+    if action not in {"create", "rename"}:
+        return category_redirect("无法识别分类操作。", manage=True)
+
+    name = request.form.get("name", "").strip()
+    if not 1 <= len(name) <= 80 or any(ord(character) < 32 for character in name):
+        return category_redirect("请输入 1 至 80 个字符的分类名称。", manage=True)
+    if name in {"全部", "未分类"}:
+        return category_redirect("请选择其他分类名称。", manage=True)
+    try:
+        if action == "create":
+            create_bookmark_category(name)
+            message = f"已新建分类「{name}」。"
+        elif category_id is not None and rename_bookmark_category(category_id, name):
+            message = f"分类已改名为「{name}」。"
+        else:
+            message = "找不到这个分类。"
+    except sqlite3.IntegrityError:
+        message = "这个分类名称已存在。"
+    return category_redirect(message, manage=True)
+
+
+@app.post("/categories/move")
+def move_bookmarks_to_category():
+    wants_json = request.accept_mimetypes.best_match(["text/html", "application/json"]) == "application/json"
+
+    def respond(message, status=200, **data):
+        if wants_json:
+            return jsonify(message=message, **data), status
+        return category_redirect(message)
+
+    if not form_csrf_valid():
+        return respond("请求验证失败，请刷新页面后重试。", 400)
+    destination = request.form.get("destination", "")
+    category_id = parse_category_id(destination)
+    if category_id is None and destination != "uncategorized":
+        return respond("请选择目标分类。", 400)
+    tweet_ids = dict.fromkeys(request.form.getlist("tweet_id"))
+    if not tweet_ids or not all(tweet_id.isascii() and tweet_id.isdigit() for tweet_id in tweet_ids):
+        return respond("请选择要移动的收藏。", 400)
+    moved = assign_bookmark_category(tweet_ids, category_id)
+    if moved is None:
+        return respond("目标分类已不存在，请重新选择。", 404)
+    message = f"已移动 {len(moved)} 条收藏。" if moved else "没有需要移动的收藏。"
+    if not wants_json:
+        return category_redirect(message)
+    counts = {"uncategorized" if key is None else str(key): count
+              for key, count in get_bookmark_category_counts().items()}
+    return respond(message, moved_ids=moved, category_counts=counts)
 
 
 sync_lock = threading.Lock()
@@ -1286,22 +1452,30 @@ def sync_worker(mode):
         )
         tweet_ids = report["unique_tweet_ids"]
         coverage = report["status"]
+        limited = report["stop_reason"] == "direct_rate_limited"
         if not tweet_ids and coverage != "complete":
             update_sync_state(
                 status="error",
                 reason=report["reason"],
-                message=report["capture_error"] or "未读取到可同步的收藏，请检查专用 Chrome 中的 X 收藏页。",
+                message="X 暂时限制了收藏读取，请稍后再同步。" if limited else (
+                    report["capture_error"] or "未读取到可同步的收藏，请检查专用 Chrome 中的 X 收藏页。"
+                ),
             )
             return
 
         sync_head = report["sync_head"] if coverage in {"complete", "probable_end", "incremental"} else None
+        new_ids = [tweet_id for tweet_id in tweet_ids if tweet_id not in existing]
         added = import_remote_bookmarks(
-            (tweet_id for tweet_id in tweet_ids if tweet_id not in existing),
+            new_ids,
             x_order=report.get("x_bookmark_order", tweet_ids),
             observed_at=bookmark_order_timestamp(report),
             sync_head=sync_head,
             account=report.get("account"),
         )
+        if added:
+            with fetch_lock:
+                queued_sync_metadata.update(new_ids)
+                start_queued_metadata()
         removed, reconcile_message = reconcile_removed_bookmarks(report, tracked, cdp_url) if mode == "full" else (0, "")
         update_sync_state(
             status="completed",
@@ -1309,7 +1483,7 @@ def sync_worker(mode):
                 "complete": "全量同步完成，已确认 X 的末页。",
                 "probable_end": "同步完成。两次采集在同一处结束，疑似已到末尾。",
                 "incremental": "增量同步完成，已与上次的收藏顺序接上。",
-                "incomplete": "本轮同步结束，已保存读到的收藏。",
+                "incomplete": "X 暂时限制了收藏读取，已保存读到的收藏。" if limited else "本轮同步结束，已保存读到的收藏。",
             }[coverage],
             total=len(tweet_ids),
             added=added,
@@ -1539,6 +1713,7 @@ def delete_bookmark_route():
     wants_json = request.accept_mimetypes.best_match(["text/html", "application/json"]) == "application/json"
     query = request.form.get("q", "")
     author = request.form.get("author", "")
+    category = request.form.get("category", "")
     tweet_id = request.form.get("tweet_id", "").strip()
 
     if not form_csrf_valid():
@@ -1556,8 +1731,9 @@ def delete_bookmark_route():
     if wants_json:
         return jsonify(message=message), status
     if status in {200, 502}:
-        return redirect(url_for("index", message=message, q=query or None, author=author or None))
-    return render_home(message, query=query, author=author), status
+        return redirect(url_for("index", message=message, q=query or None, author=author or None,
+                                category=category or None))
+    return render_home(message, query=query, author=author, category=category), status
 
 
 @app.route("/import-notes", methods=["POST"])
@@ -1614,7 +1790,7 @@ def start_fetch():
         return jsonify(ok=False, message="批次数量只能选择 50、100 或 200。"), 400
 
     with fetch_lock:
-        if fetch_state["status"] in ("running", "paused", "stopping"):
+        if fetch_state["status"] in ACTIVE_FETCH_STATUSES:
             return jsonify(ok=False, message="已有获取任务正在运行。"), 409
 
         candidates = get_fetch_candidates(retry=retry)
@@ -1624,26 +1800,7 @@ def start_fetch():
                 message="目前没有待获取的帖子。" if not retry else "目前没有失败项需要重试。"
             )
 
-        fetch_state.update({
-            "status": "running",
-            "retry": retry,
-            "total": len(candidates),
-            "processed": 0,
-            "success": 0,
-            "failed": 0,
-            "current_id": "",
-            "message": "任务已启动，正在准备获取...",
-            "started_at": time.time(),
-            "finished_at": None
-        })
-        fetch_resume_event.set()
-        try:
-            threading.Thread(
-                target=fetch_worker, args=(candidates,), name="bookmark-metadata", daemon=True,
-            ).start()
-        except RuntimeError:
-            app.logger.exception("无法启动帖子信息获取任务")
-            fetch_state.update(status="error", message="无法启动获取任务，请稍后重试。", finished_at=time.time())
+        if not start_metadata_task(candidates, retry=retry):
             return jsonify(ok=False, message=fetch_state["message"]), 500
     return jsonify(ok=True, total=len(candidates), message="获取任务已启动。")
 

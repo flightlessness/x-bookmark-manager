@@ -188,12 +188,12 @@ def run(repo, support, log, BrowserError, sync_playwright):
             web_page = context.pages[0] if context.pages else context.new_page()
             web_page.goto(web_url, wait_until="domcontentloaded", timeout=12000)
             login_page = None
-            request_capture = True
+            request_capture = False
             next_check = 0.0
             quitting = False
             report = latest_report(reports)
             report_at_start = report
-            note = "网站已打开。登录 X 后会自动采集。"
+            note = "管理器已打开。可在网页中同步 X 收藏。"
             last_note = None
 
             while True:
@@ -227,10 +227,11 @@ def run(repo, support, log, BrowserError, sync_playwright):
                         elif action in {"login", "capture"}:
                             if action == "capture":
                                 request_capture = collector is None
-                            if login_page is None or login_page.is_closed():
+                            elif login_page is None or login_page.is_closed():
                                 login_page = context.new_page()
                                 login_page.goto("https://x.com/i/bookmarks", wait_until="commit", timeout=10000)
-                            login_page.bring_to_front()
+                            if action == "login":
+                                login_page.bring_to_front()
                         elif action == "preview" and report:
                             open_preview(context, web_url, report)
                     except BrowserError:
@@ -239,12 +240,13 @@ def run(repo, support, log, BrowserError, sync_playwright):
                     if request_capture and collector is None and time.monotonic() >= next_check:
                         next_check = time.monotonic() + 2
                         try:
-                            if login_page is None:
+                            if login_page is None or login_page.is_closed():
                                 login_page = context.new_page()
                                 login_page.goto("https://x.com/i/bookmarks", wait_until="commit", timeout=10000)
-                                web_page.bring_to_front()
                             if signed_in(login_page):
                                 request_capture = False
+                                login_page.close()
+                                login_page = None
                                 report_at_start = report
                                 collector = subprocess.Popen([
                                     PYTHON, str(repo / "scripts/diagnostics/bookmark_sync_diagnostic.py"),

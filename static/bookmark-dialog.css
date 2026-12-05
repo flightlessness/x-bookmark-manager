@@ -1,0 +1,15 @@
+#bookmark-dialog {
+    box-sizing: border-box;
+    width: min(420px, calc(100% - 32px));
+    color: #222;
+    background: white;
+    border: 1px solid #e5e5e5;
+    border-radius: 16px;
+    padding: 22px;
+    box-shadow: 0 12px 35px #0003;
+}
+#bookmark-dialog::backdrop { background: #0007; }
+#bookmark-dialog h2 { margin: 0 0 10px; font-size: 18px; }
+#bookmark-dialog p { margin: 0; line-height: 1.6; overflow-wrap: anywhere; }
+.bookmark-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+.bookmark-dialog-actions button { min-height: 42px; margin: 0; }

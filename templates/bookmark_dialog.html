@@ -1,0 +1,9 @@
+<dialog id="bookmark-dialog" aria-labelledby="bookmark-dialog-title" aria-describedby="bookmark-dialog-message">
+    <h2 id="bookmark-dialog-title">确认操作</h2>
+    <p id="bookmark-dialog-message"></p>
+    <form method="dialog" class="bookmark-dialog-actions">
+        <button type="submit" value="cancel" class="secondary" autofocus>取消</button>
+        <button type="submit" value="confirm">确定</button>
+    </form>
+</dialog>
+<script src="{{ url_for('static', filename='bookmark-dialog.js') }}"></script>

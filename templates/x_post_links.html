@@ -1,0 +1,18 @@
+{% set user_agent = request.user_agent.string %}
+{% set ios = 'iPhone' in user_agent or 'iPad' in user_agent or 'iPod' in user_agent %}
+{% set mobile = ios or 'Android' in user_agent %}
+
+{% macro x_post_attrs(item) -%}
+    {% set web_url = x_post_web_url(item) -%}
+    {% if ios and web_url != '#' -%}
+        href="twitter://status?id={{ item.tweet_id }}"
+    {%- else -%}
+        href="{{ web_url }}"{% if not mobile %} target="_blank"{% endif %} rel="noopener noreferrer"
+    {%- endif %}
+{%- endmacro %}
+
+{% macro x_post_web_fallback(item) -%}
+    {% if ios %}
+        <a href="{{ x_post_web_url(item) }}" target="_blank" rel="noopener noreferrer">网页链接 ↗</a>
+    {% endif %}
+{%- endmacro %}

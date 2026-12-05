@@ -3,22 +3,27 @@ import os
 import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
-from io import BytesIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier, Event, Lock
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import MagicMock, Mock, patch
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import database
+from scripts.desktop import launcher
 from scripts.desktop.launcher import ShutdownGate, can_close_website
 from scripts.diagnostics.bookmark_sync_diagnostic import (
     BOOKMARK_NETWORK_ERROR,
     analyze_pages,
+    analyze_report,
     embedded_bookmark_page,
+    follow_bookmark_pages,
     is_bookmarks_request,
     parse_page,
+    try_direct_pagination,
 )
 
 
@@ -39,6 +44,75 @@ def timeline(tweet_id, cursor=None, terminal=False):
 
 
 class PaginationTests(TestCase):
+    def test_direct_pagination_uses_the_observed_endpoint_and_cursor(self):
+        first = {"request_cursor": None, "page": parse_page(timeline("10", cursor="next"))}
+        payload = timeline("11")
+        payload["data"]["bookmark_timeline_v2"]["timeline"]["instructions"].append(
+            {"type": "TimelineTerminateTimeline", "direction": "Bottom"}
+        )
+        template = Mock(method="GET", url=(
+            "https://x.com/i/api/graphql/example/BookmarkTimeline?" + urlencode({
+                "variables": json.dumps({"count": 20, "cursor": "old"}), "features": "{}",
+            })
+        ))
+        template.all_headers.return_value = {"x-twitter-active-user": "yes", "cookie": "fixture"}
+        page = Mock()
+        page.evaluate.return_value = {"status": 200, "data": payload}
+        records = [first]
+        self.assertEqual(follow_bookmark_pages(page, records, template, [], None), "end_confirmed")
+        sent = page.evaluate.call_args.args[1]
+        variables = json.loads(parse_qs(urlsplit(sent["url"]).query)["variables"][0])
+        self.assertEqual(variables, {"count": 20, "cursor": "next"})
+        self.assertEqual(sent["headers"], {"x-twitter-active-user": "yes"})
+        self.assertEqual(analyze_pages(records)["unique_tweet_ids"], ["10", "11"])
+
+        page.evaluate.reset_mock()
+        page.evaluate.return_value = {"status": 429, "data": None}
+        records = [first]
+        self.assertEqual(follow_bookmark_pages(page, records, template, [], None), "direct_rate_limited")
+        self.assertEqual(records, [first])
+        self.assertEqual(page.evaluate.call_count, 1)
+
+        page.evaluate.return_value = {"status": 403, "data": None}
+        observer = Mock()
+        self.assertIsNone(try_direct_pagination(page, records, {}, [template], [], None, observer))
+        page.remove_listener.assert_called_once_with("request", observer)
+        page.on.assert_called_once_with("request", observer)
+        self.assertEqual(records, [first])
+
+    def test_direct_repeated_tail_requires_two_matching_reads(self):
+        def capture(ids):
+            first = parse_page(timeline("10", cursor="tail")) | {"tweet_ids": ids}
+            empty = first | {"tweet_ids": []}
+            return {
+                "stop_reason": "direct_repeated_tail", "requests": [
+                    {"request_cursor": None, "page": first},
+                    {"request_cursor": "tail", "page": empty, "source": "direct_pagination"},
+                ],
+            }
+
+        ids = ["10", "11", "12", "13", "14"]
+        report = capture(ids)
+        self.assertEqual(analyze_report(report)["status"], "incomplete")
+        self.assertEqual(analyze_report(report | {"verification": capture(ids[::-1])})["status"], "incomplete")
+        self.assertEqual(analyze_report(report | {"verification": capture(ids)})["status"], "probable_end")
+
+    def test_desktop_start_does_not_open_or_collect_x(self):
+        context_manager = MagicMock()
+        browser = context_manager.__enter__.return_value.chromium.connect_over_cdp.return_value
+        browser_context = Mock(pages=[Mock()])
+        browser.contexts = [browser_context]
+        project = SimpleNamespace(fetch_lock=Lock(), fetch_state={"status": "idle"},
+                                  get_sync_state=lambda: {"status": "idle"})
+        with TemporaryDirectory() as temp, patch.object(launcher, "notify"), patch.object(
+            launcher, "next_command", side_effect=lambda commands: (commands.put(""), commands.put("quit")),
+        ), patch.object(launcher, "wait_for_chrome", return_value="http://127.0.0.1:9223"), patch.object(
+            launcher, "start_website", return_value=(project, ShutdownGate(None), Mock(), "http://127.0.0.1:8765"),
+        ), patch.object(launcher.subprocess, "Popen", return_value=Mock(poll=lambda: 0)) as popen:
+            launcher.run(Path(temp), Path(temp), StringIO(), RuntimeError, lambda: context_manager)
+        browser_context.new_page.assert_not_called()
+        self.assertEqual(popen.call_count, 1)
+
     def test_new_history_document_and_later_page_form_a_chain(self):
         state = json.dumps(timeline("10", cursor="next"), separators=(",", ":"))
         html = f"<script>cache.push({json.dumps(state)});</script>"
@@ -164,6 +238,41 @@ class AppTests(TestCase):
             with project.fetch_lock:
                 project.fetch_state["status"] = "idle"
 
+    def test_metadata_failures_show_latest_attempt_first_and_support_old_records(self):
+        project = self.project
+        for tweet_id, source_order in [(51, 1), (52, 2), (53, 3)]:
+            database.save_bookmark({"tweet_id": str(tweet_id), "source_order": source_order})
+        with database.database_session() as conn:
+            conn.execute("ALTER TABLE bookmarks DROP COLUMN metadata_failed_at")
+            conn.execute("UPDATE bookmarks SET metadata_status = 'error' WHERE tweet_id = '51'")
+        database.init_db()
+
+        batch_time = datetime(2026, 12, 4, 1, tzinfo=timezone.utc)
+        retry_time = batch_time + timedelta(seconds=1)
+        candidates = database.get_fetch_candidates()
+        with patch.object(project, "fetch_state", project.fetch_state.copy()), patch.object(
+            project.requests, "get", side_effect=project.requests.exceptions.SSLError("simulated TLS error"),
+        ), patch.object(database, "datetime", wraps=datetime) as clock:
+            clock.now.side_effect = [batch_time, batch_time, retry_time]
+            project.fetch_worker(candidates)
+            response = self.client.post("/retry-one", data={"tweet_id": "53"})
+
+        html = response.get_data(as_text=True)
+        self.assertLess(html.index("Tweet ID：53"), html.index("Tweet ID：52"))
+        self.assertLess(html.index("Tweet ID：52"), html.index("Tweet ID：51"))
+        self.assertIn(f'datetime="{retry_time.isoformat(timespec="microseconds")}"', html)
+        self.assertIn(f'datetime="{batch_time.isoformat(timespec="microseconds")}"', html)
+        self.assertIn("时间未记录", html)
+
+        fetched = SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"status": {"text": "Recovered"}})
+        with patch.object(project.requests, "get", return_value=fetched):
+            html = self.client.post("/retry-one", data={"tweet_id": "53"}).get_data(as_text=True)
+        item = next(item for item in database.get_all_bookmarks() if item["tweet_id"] == "53")
+        self.assertEqual(item["metadata_status"], "success")
+        self.assertEqual(item["metadata_error"], "")
+        self.assertIsNone(item["metadata_failed_at"])
+        self.assertNotIn(f'datetime="{retry_time.isoformat(timespec="microseconds")}"', html)
+
     def test_restore_keeps_a_bookmark_that_has_already_returned(self):
         database.save_bookmark({"tweet_id": "44", "text": "archive"})
         self.assertTrue(database.prepare_delete("44"))
@@ -171,6 +280,184 @@ class AppTests(TestCase):
         database.save_bookmark({"tweet_id": "44", "text": "current"})
         self.assertFalse(database.restore_deleted_bookmark("44"))
         self.assertEqual(database.get_all_bookmarks()[0]["text"], "current")
+
+    def test_sync_queues_only_new_posts_and_saves_images_for_offline_display(self):
+        project = self.project
+        database.save_bookmark({"tweet_id": "61", "text": "Existing text"})
+        report = {
+            "status": "incremental", "reason": "matched_previous_head", "stop_reason": "incremental_overlap",
+            "account": "fixture", "unique_tweet_ids": ["62", "61"], "sync_head": ["62", "61"],
+            "started_at": datetime.now(timezone.utc).isoformat(), "capture_error": None,
+        }
+        with patch.object(project, "fetch_state", {"status": "running"}), patch.object(
+            project, "queued_sync_metadata", set(),
+        ), patch.object(project, "sync_state", project.sync_defaults.copy()), patch.object(
+            project, "collect_report", return_value=report,
+        ), patch.object(project, "start_metadata_task") as task:
+            project.sync_worker("incremental")
+            task.assert_not_called()
+            self.assertEqual(project.queued_sync_metadata, {"62"})
+            project.fetch_state["status"] = "completed"
+            with project.fetch_lock:
+                project.start_queued_metadata()
+            queued = task.call_args.args[0]
+            self.assertEqual([item["tweet_id"] for item in queued], ["62"])
+
+        image_url = "https://pbs.twimg.com/media/fixture?format=png"
+        payload = {"status": {"text": "New text", "author": {"name": "New author"},
+                              "media": {"all": [{"type": "photo", "url": image_url}]}}}
+        fetched = SimpleNamespace(raise_for_status=lambda: None, json=lambda: payload)
+        image = MagicMock()
+        image.__enter__.return_value = image
+        image.status_code = 200
+        image.headers = {"Content-Type": "image/png"}
+        image.iter_content.return_value = [b"test image bytes"]
+        with patch.object(project.requests, "get", side_effect=[fetched, image]) as get:
+            project.fetch_one_metadata(queued[0])
+            self.assertFalse(get.call_args.kwargs["allow_redirects"])
+        page = self.client.get("/").get_data(as_text=True)
+        self.assertIn("Existing text", page)
+        self.assertIn("New author", page)
+        path = re.search(r'src="(/bookmark-media/[^" ]+)"', page)[1]
+        with self.client.get(path) as response:
+            self.assertEqual(response.data, b"test image bytes")
+        self.assertTrue(database.prepare_delete("62"))
+        self.assertTrue(database.finalize_delete("62"))
+        self.assertIn(path, self.client.get("/trash").get_data(as_text=True))
+
+    def test_post_links_use_the_tweet_id_on_ios_and_keep_web_links(self):
+        database.save_bookmark({"tweet_id": "71", "url": "https://twitter.com/Original/status/71?s=20"})
+        database.save_bookmark({"tweet_id": "72", "url": "https://x.com/Other/status/73"})
+        database.update_metadata("71", {"metadata_status": "error", "thumbnail_url": "https://pbs.twimg.com/media/fixture"})
+        iphone = {"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X)"}
+        phone_page = self.client.get("/", headers=iphone).get_data(as_text=True)
+        self.assertEqual(phone_page.count('href="twitter://status?id=71"'), 3)
+        self.assertIn('href="twitter://status?id=72"', phone_page)
+        self.assertIn('href="https://x.com/Original/status/71"', phone_page)
+        self.assertIn('href="https://x.com/i/web/status/72"', phone_page)
+
+        database.update_metadata("71", {"author_username": "Current"})
+        desktop_page = self.client.get("/").get_data(as_text=True)
+        self.assertIn('href="https://x.com/Current/status/71" target="_blank"', desktop_page)
+        self.assertNotIn("twitter://", desktop_page)
+        self.assertTrue(database.prepare_delete("71"))
+        self.assertTrue(database.finalize_delete("71"))
+        trash_page = self.client.get("/trash", headers=iphone).get_data(as_text=True)
+        self.assertEqual(trash_page.count('href="twitter://status?id=71"'), 2)
+        self.assertIn('href="https://x.com/Current/status/71"', trash_page)
+
+    def test_full_sync_keeps_unavailable_posts_in_the_local_library(self):
+        project = self.project
+        with database.database_session() as conn:
+            conn.execute("""
+                INSERT INTO bookmarks (tweet_id, text, x_bookmark_rank, x_bookmark_account)
+                VALUES ('71', 'saved text', 1, 'fixture'), ('72', 'will archive', 2, 'fixture')
+            """)
+        report = {"status": "complete", "account": "fixture", "unique_tweet_ids": []}
+
+        def verification(*_args, **_kwargs):
+            yield "71", None
+            yield "72", False
+
+        with patch.object(project, "sync_state", project.sync_defaults.copy()), patch.object(
+            project, "verify_bookmark_states", side_effect=verification,
+        ):
+            removed, _ = project.reconcile_removed_bookmarks(report, database.get_tracked_x_bookmarks(), None)
+        self.assertEqual(removed, 1)
+        self.assertEqual(database.get_bookmark_ids(), {"71"})
+        self.assertEqual(database.get_all_bookmarks()[0]["text"], "saved text")
+
+    def test_article_preview_and_cover_when_post_text_is_empty(self):
+        project = self.project
+        database.save_bookmark({"tweet_id": "81"})
+        cover_url = "https://pbs.twimg.com/media/article-cover.jpg"
+        fetched = SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"status": {
+            "text": "", "article": {
+                "id": "91", "title": "Article title", "preview_text": "Article preview",
+                "cover_media": {"media_info": {"original_img_url": cover_url}},
+            },
+        }})
+        with patch.object(project.requests, "get", return_value=fetched), patch.object(project, "cache_image") as cache:
+            project.fetch_one_metadata(database.get_all_bookmarks()[0])
+            cache.assert_any_call(cover_url)
+        html = self.client.get("/").get_data(as_text=True)
+        self.assertIn("Article preview", html)
+        self.assertIn("https://x.com/i/article/91", html)
+        self.assertIn(cover_url, html)
+
+    def test_category_workflow_preserves_posts_and_combines_filters(self):
+        for tweet_id, text in [("101", "Alpha subject"), ("102", "Beta subject"), ("103", "Alpha unfiled")]:
+            database.save_bookmark({"tweet_id": tweet_id, "text": text, "author_id": "9", "author_name": "作者"})
+
+        def manage(**fields):
+            return self.client.post("/categories", data={"csrf_token": self.csrf, **fields}, follow_redirects=True)
+
+        self.assertIn("已新建分类「Research」", manage(action="create", name=" Research ").get_data(as_text=True))
+        self.assertIn("这个分类名称已存在", manage(action="create", name="research").get_data(as_text=True))
+        folder = database.get_bookmark_categories()[0]["id"]
+        move = self.client.post("/categories/move", data={
+            "csrf_token": self.csrf, "tweet_id": ["101", "102", "101"], "destination": folder,
+        }, follow_redirects=True)
+        self.assertIn("已移动 2 条收藏", move.get_data(as_text=True))
+
+        filtered = self.client.get("/", query_string={"category": folder, "author": "id:9", "q": "Alpha"}).get_data(as_text=True)
+        self.assertIn("Alpha subject", filtered)
+        self.assertNotIn("Alpha unfiled", filtered)
+        self.assertNotIn("Beta subject", filtered)
+        self.assertIn("取消选中的收藏", filtered)
+
+        self.assertTrue(database.prepare_delete("102"))
+        self.assertTrue(database.finalize_delete("102"))
+        self.assertIn("分类已改名为「资料」", manage(action="rename", name="资料", category_id=folder).get_data(as_text=True))
+        self.assertTrue(database.restore_deleted_bookmark("102"))
+        self.assertIn("Beta subject", self.client.get(f"/?category={folder}").get_data(as_text=True))
+        self.assertTrue(database.prepare_delete("102"))
+        self.assertTrue(database.finalize_delete("102"))
+        manage(action="delete", category_id=folder)
+        manage(action="create", name="资料")
+        self.assertTrue(database.restore_deleted_bookmark("102"))
+        self.assertEqual(database.get_bookmark_ids(), {"101", "102", "103"})
+        self.assertTrue(all(item["category_id"] is None for item in database.get_all_bookmarks()))
+
+    def test_category_migration_and_validation(self):
+        database.save_bookmark({"tweet_id": "111", "text": "Legacy active"})
+        with database.database_session() as conn:
+            conn.execute("ALTER TABLE bookmarks DROP COLUMN category_id")
+            conn.execute("UPDATE bookmarks SET category = '旧分类' WHERE tweet_id = '111'")
+            conn.execute("INSERT INTO deleted_bookmarks (tweet_id, bookmark_data) VALUES (?, ?)", (
+                "112", json.dumps({"tweet_id": "112", "category": "旧分类"}),
+            ))
+        database.init_db()
+        folder = database.get_bookmark_categories()[0]["id"]
+        self.assertTrue(database.restore_deleted_bookmark("112"))
+        self.assertEqual({item["category_id"] for item in database.get_all_bookmarks()}, {folder})
+
+        payload = {"destination": "uncategorized", "tweet_id": "111"}
+        denied = self.client.post("/categories/move", data=payload, follow_redirects=True)
+        self.assertIn("请求验证失败", denied.get_data(as_text=True))
+        unknown = self.client.post("/categories/move", data={**payload, "destination": "999", "csrf_token": self.csrf}, follow_redirects=True)
+        self.assertIn("目标分类已不存在", unknown.get_data(as_text=True))
+        moved = self.client.post("/categories/move", data={**payload, "csrf_token": self.csrf}, follow_redirects=True)
+        self.assertIn("已移动 1 条收藏", moved.get_data(as_text=True))
+        html = self.client.get("/?category=uncategorized").get_data(as_text=True)
+        self.assertIn("Legacy active", html)
+
+    def test_bulk_category_move_returns_only_changed_bookmarks(self):
+        for tweet_id in ("121", "122", "123"):
+            database.save_bookmark({"tweet_id": tweet_id})
+        html = self.client.get("/").get_data(as_text=True)
+        self.assertIn('id="bulk-delete"', html)
+        self.assertEqual(html.count('class="select-bookmark"'), 3)
+
+        folder = database.create_bookmark_category("资料")
+        database.assign_bookmark_category(["121"], folder)
+        self.assertTrue(database.prepare_delete("123"))
+        moved = self.client.post("/categories/move", data={
+            "csrf_token": self.csrf, "destination": folder, "tweet_id": ["121", "122", "123", "999"],
+        }, headers={"Accept": "application/json"})
+        self.assertEqual(moved.status_code, 200)
+        self.assertEqual(moved.json["moved_ids"], ["122"])
+        self.assertEqual(moved.json["category_counts"], {str(folder): 2, "uncategorized": 1})
 
     def test_oauth_error_is_plain_text_and_expired_tokens_are_visible(self):
         error = self.client.get("/callback", query_string={"error": "<em>test</em>"})

@@ -13,6 +13,7 @@ tokens.json
 
 # Local backups and personal bookmark exports
 /backups/
+/bookmark_media/
 *.bak
 *.bak_*
 /x_bookmark_ids*.json

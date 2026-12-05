@@ -1,6 +1,7 @@
 import sqlite3
 import json
 from contextlib import closing, contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
 DB_PATH = Path(__file__).parent / "bookmarks.db"
@@ -9,6 +10,7 @@ DB_PATH = Path(__file__).parent / "bookmarks.db"
 def get_connection():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
 
@@ -19,7 +21,16 @@ def database_session():
 
 
 def init_db():
+    init_deleted_db()
     with database_session() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS bookmark_categories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                name_key TEXT NOT NULL UNIQUE
+            )
+        """)
         conn.execute("""
             CREATE TABLE IF NOT EXISTS bookmarks (
                 tweet_id TEXT PRIMARY KEY,
@@ -51,6 +62,8 @@ def init_db():
             "media_type": "TEXT DEFAULT ''",
             "metadata_status": "TEXT DEFAULT 'pending'",
             "metadata_error": "TEXT DEFAULT ''",
+            "metadata_failed_at": "TEXT",
+            "category_id": "INTEGER REFERENCES bookmark_categories(id) ON DELETE SET NULL",
             "x_bookmark_rank": "INTEGER",
             "x_bookmark_account": "TEXT",
         }
@@ -60,6 +73,9 @@ def init_db():
                 conn.execute(
                     f"ALTER TABLE bookmarks ADD COLUMN {name} {definition}"
                 )
+
+        if "category_id" not in columns:
+            migrate_category_names(conn)
 
         conn.execute("""
             CREATE TABLE IF NOT EXISTS x_bookmark_order_state (
@@ -74,17 +90,46 @@ def init_db():
                 head_ids TEXT NOT NULL
             )
         """)
-    init_deleted_db()
+
+
+def category_id_for_name(conn, name):
+    key = name.casefold()
+    conn.execute("""
+        INSERT INTO bookmark_categories (name, name_key) VALUES (?, ?)
+        ON CONFLICT(name_key) DO NOTHING
+    """, (name, key))
+    return conn.execute("SELECT id FROM bookmark_categories WHERE name_key = ?", (key,)).fetchone()[0]
+
+
+def migrate_category_names(conn):
+    for row in conn.execute("SELECT DISTINCT category FROM bookmarks WHERE category <> ''").fetchall():
+        name = row["category"].strip()
+        if name:
+            category_id = category_id_for_name(conn, name)
+            conn.execute("UPDATE bookmarks SET category_id = ? WHERE category = ?", (category_id, row["category"]))
+
+    for row in conn.execute("SELECT tweet_id, bookmark_data FROM deleted_bookmarks").fetchall():
+        try:
+            snapshot = json.loads(row["bookmark_data"])
+        except (TypeError, ValueError):
+            continue
+        name = snapshot.get("category") if isinstance(snapshot, dict) else None
+        if isinstance(name, str) and name.strip():
+            snapshot["category_id"] = category_id_for_name(conn, name.strip())
+            conn.execute("UPDATE deleted_bookmarks SET bookmark_data = ? WHERE tweet_id = ?",
+                         (json.dumps(snapshot, ensure_ascii=False), row["tweet_id"]))
 
 
 def save_bookmark(bookmark):
     with database_session() as conn:
+        category = (bookmark.get("category") or "").strip()
+        category_id = category_id_for_name(conn, category) if category else None
         conn.execute("""
             INSERT INTO bookmarks (
                 tweet_id, text, author_id, author_name,
-                created_at, url, category, tags, source_order
+                created_at, url, category, tags, source_order, category_id
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(tweet_id) DO UPDATE SET
                 url = excluded.url,
                 source_order = CASE
@@ -99,10 +144,60 @@ def save_bookmark(bookmark):
             bookmark.get("author_name", ""),
             bookmark.get("created_at", ""),
             bookmark.get("url", ""),
-            bookmark.get("category", ""),
+            category,
             bookmark.get("tags", ""),
-            bookmark.get("source_order", 0)
+            bookmark.get("source_order", 0),
+            category_id,
         ))
+
+
+def get_bookmark_categories():
+    with database_session() as conn:
+        return [dict(row) for row in conn.execute("SELECT id, name FROM bookmark_categories ORDER BY name_key")]
+
+
+def create_bookmark_category(name):
+    with database_session() as conn:
+        cursor = conn.execute("INSERT INTO bookmark_categories (name, name_key) VALUES (?, ?)", (name, name.casefold()))
+        return cursor.lastrowid
+
+
+def rename_bookmark_category(category_id, name):
+    with database_session() as conn:
+        cursor = conn.execute("UPDATE bookmark_categories SET name = ?, name_key = ? WHERE id = ?",
+                              (name, name.casefold(), category_id))
+        return bool(cursor.rowcount)
+
+
+def delete_bookmark_category(category_id):
+    with database_session() as conn:
+        return bool(conn.execute("DELETE FROM bookmark_categories WHERE id = ?", (category_id,)).rowcount)
+
+
+def assign_bookmark_category(tweet_ids, category_id):
+    with database_session() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if category_id is not None and not conn.execute(
+            "SELECT 1 FROM bookmark_categories WHERE id = ?", (category_id,),
+        ).fetchone():
+            return None
+        cursor = conn.execute("""
+            UPDATE bookmarks SET category_id = ?
+            WHERE tweet_id IN (SELECT value FROM json_each(?)) AND category_id IS NOT ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM deleted_bookmarks AS deleted
+                  WHERE deleted.tweet_id = bookmarks.tweet_id AND deleted.x_sync_status = 'pending'
+              )
+            RETURNING tweet_id
+        """, (category_id, json.dumps(list(tweet_ids)), category_id))
+        return [row["tweet_id"] for row in cursor]
+
+
+def get_bookmark_category_counts():
+    with database_session() as conn:
+        return {row["category_id"]: row["total"] for row in conn.execute("""
+            SELECT category_id, COUNT(*) AS total FROM bookmarks GROUP BY category_id
+        """)}
 
 
 def update_metadata(tweet_id, metadata):
@@ -123,18 +218,20 @@ def update_metadata(tweet_id, metadata):
         "metadata_error",
     }
 
-    fields = [
-        field for field in metadata
-        if field in allowed_fields
-    ]
+    values_by_field = {field: value for field, value in metadata.items() if field in allowed_fields}
+    if "metadata_status" in values_by_field:
+        values_by_field["metadata_failed_at"] = (
+            datetime.now(timezone.utc).isoformat(timespec="microseconds")
+            if values_by_field["metadata_status"] == "error" else None
+        )
 
-    if not fields:
+    if not values_by_field:
         return
 
     assignments = ", ".join(
-        f"{field} = ?" for field in fields
+        f"{field} = ?" for field in values_by_field
     )
-    values = [metadata[field] for field in fields]
+    values = list(values_by_field.values())
     values.append(tweet_id)
 
     with database_session() as conn:
@@ -195,8 +292,8 @@ def update_x_bookmark_order(conn, tweet_ids, observed_at):
         SELECT tweet_id, x_bookmark_rank FROM bookmarks
         ORDER BY x_bookmark_rank, tweet_id
     """).fetchall()
-    existing = {row["tweet_id"] for row in rows}
-    observed = dict.fromkeys(tweet_id for tweet_id in tweet_ids if tweet_id in existing)
+    current_ranks = {row["tweet_id"]: row["x_bookmark_rank"] for row in rows}
+    observed = dict.fromkeys(tweet_id for tweet_id in tweet_ids if tweet_id in current_ranks)
     if not observed:
         return
 
@@ -207,7 +304,7 @@ def update_x_bookmark_order(conn, tweet_ids, observed_at):
     ]
     conn.executemany(
         "UPDATE bookmarks SET x_bookmark_rank = ? WHERE tweet_id = ?",
-        enumerate(ordered, start=1),
+        ((rank, tweet_id) for rank, tweet_id in enumerate(ordered, start=1) if current_ranks[tweet_id] != rank),
     )
     conn.execute("""
         INSERT INTO x_bookmark_order_state (id, observed_at) VALUES (1, ?)
@@ -475,6 +572,10 @@ def restore_deleted_bookmark(tweet_id):
             for key, value in item.items()
             if key in columns and key not in {"x_bookmark_rank", "x_bookmark_account"}
         }
+        if data.get("category_id") is not None and not conn.execute(
+            "SELECT 1 FROM bookmark_categories WHERE id = ?", (data["category_id"],),
+        ).fetchone():
+            data["category_id"] = None
 
         names = list(data.keys())
         placeholders = ", ".join("?" for _ in names)

@@ -1,0 +1,11 @@
+<script>
+for (const cover of document.querySelectorAll(".grid img.cover")) {
+    const sizeCard = () => {
+        if (cover.naturalHeight > 0 && cover.naturalWidth > cover.naturalHeight) {
+            cover.closest(".card").classList.add("landscape-cover");
+        }
+    };
+    if (cover.complete) sizeCard();
+    else cover.addEventListener("load", sizeCard, { once: true });
+}
+</script>

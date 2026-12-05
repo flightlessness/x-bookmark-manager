@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import gettempdir
 from time import monotonic
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse
 
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
@@ -22,6 +22,20 @@ SYNC_HEAD_SIZE = 100
 SYNC_OVERLAP = 12
 TAIL_SAMPLE_SIZE = 5
 BOOKMARK_NETWORK_ERROR = "收藏请求发生网络错误"
+X_PROFILE_LINK = (
+    'a[data-testid="AppTabBar_Profile_Link"], '
+    'nav a[aria-label="Profile"], nav a[aria-label="个人资料"]'
+)
+BOOKMARK_REQUEST_HEADERS = {
+    "accept", "authorization", "x-client-transaction-id", "x-csrf-token", "x-twitter-active-user",
+    "x-twitter-auth-type", "x-twitter-client-language",
+}
+FETCH_BOOKMARK_PAGE = """async ({url, headers}) => {
+    const response = await fetch(url, {
+        headers, credentials: 'include', redirect: 'error', signal: AbortSignal.timeout(12000),
+    });
+    return {status: response.status, data: response.ok ? await response.json() : null};
+}"""
 EMBEDDED_BOOKMARK_PAGE = re.compile(
     r'"\{\s*\\"data\\"\s*:\s*\{\s*\\"bookmark_timeline_v2\\"\s*:'
 )
@@ -34,10 +48,7 @@ class CaptureBusy(RuntimeError):
 def current_x_account(page):
     if urlparse(page.url).hostname not in {"x.com", "www.x.com"}:
         return None
-    link = page.locator(
-        'a[data-testid="AppTabBar_Profile_Link"], '
-        'nav a[aria-label="Profile"], nav a[aria-label="个人资料"]'
-    ).first
+    link = page.locator(X_PROFILE_LINK).first
     if not link.count():
         return None
     path = urlparse(link.get_attribute("href", timeout=2000) or "").path
@@ -306,7 +317,7 @@ def observed_tail(records, analysis, stop_reason):
     ordered = analysis["unique_tweet_ids"]
     if (
         analysis["reason"] != "empty_repeated_cursor"
-        or stop_reason != "page_stalled"
+        or stop_reason not in {"page_stalled", "direct_repeated_tail"}
         or len(ordered) < TAIL_SAMPLE_SIZE
         or has_unresolved_request_errors(records)
     ):
@@ -318,6 +329,10 @@ def observed_tail(records, analysis, stop_reason):
         [],
     )
     network = analyze_pages(network_records(records))["unique_tweet_ids"]
+    if stop_reason == "direct_repeated_tail":
+        return ordered if network == ordered and any(
+            record.get("source") == "direct_pagination" for record in records
+        ) else []
     if network == ordered and rendered[-TAIL_SAMPLE_SIZE:] == ordered[-TAIL_SAMPLE_SIZE:]:
         return ordered
     return []
@@ -503,6 +518,99 @@ def scroll_bookmarks(page, records, pending, previous_head, on_progress, *, hist
             })
 
 
+def direct_stop(analysis, previous_head):
+    if analysis["status"] == "complete":
+        return "end_confirmed"
+    if analysis["reason"] == "empty_repeated_cursor":
+        return "direct_repeated_tail"
+    if analysis["reason"] == "missing_next_page" and has_sync_overlap(
+        analysis["unique_tweet_ids"], previous_head,
+    ):
+        return "incremental_overlap"
+    return None
+
+
+def follow_bookmark_pages(page, records, request_template, previous_head, on_progress):
+    """Continue the read-only request that the current X page made."""
+    url = urlparse(request_template.url)
+    if (request_template.method != "GET" or not is_bookmarks_request(request_template)
+            or url.scheme != "https" or url.username or url.password or url.port not in (None, 443)):
+        return None
+
+    params = dict(parse_qsl(url.query, keep_blank_values=True))
+    variables = json.loads(params["variables"])
+    headers = {
+        key: value for key, value in request_template.all_headers().items()
+        if key.lower() in BOOKMARK_REQUEST_HEADERS
+    }
+    deadline = monotonic() + CAPTURE_TIMEOUT
+    while monotonic() < deadline:
+        analysis = analyze_pages(records)
+        if on_progress:
+            on_progress(analysis["pages_in_chain"], len(analysis["unique_tweet_ids"]))
+        if stop := direct_stop(analysis, previous_head):
+            return stop
+        if analysis["reason"] not in {"missing_first_page", "missing_next_page"}:
+            return None
+
+        cursor = analysis["next_request_cursor"]
+        if cursor is None:
+            variables.pop("cursor", None)
+        else:
+            variables["cursor"] = cursor
+        params["variables"] = json.dumps(variables, separators=(",", ":"))
+        result = page.evaluate(FETCH_BOOKMARK_PAGE, {
+            "url": url._replace(query=urlencode(params), fragment="").geturl(),
+            "headers": headers,
+        })
+        if result["status"] == 429:
+            return "direct_rate_limited"
+        if result["status"] != 200:
+            return None
+        records.append({
+            "source": "direct_pagination", "request_cursor": cursor,
+            "page": parse_page(result["data"]),
+        })
+    return "capture_timeout"
+
+
+def try_direct_pagination(page, records, pending, templates, previous_head, on_progress, on_request):
+    try:
+        analysis = analyze_pages(records)
+        reason = direct_stop(analysis, previous_head)
+        if not pending and not has_unresolved_request_errors(records) and reason in {
+            "end_confirmed", "incremental_overlap",
+        }:
+            return reason
+
+        if not templates:
+            page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+        deadline = monotonic() + 5
+        while (not templates or pending) and monotonic() < deadline:
+            page.wait_for_timeout(200)
+        if any(record.get("status") == 429 for record in records):
+            return "direct_rate_limited"
+        if not templates or pending or has_unresolved_request_errors(records):
+            return None
+
+        candidate_pages = records.copy()
+        # A fetch from the page also emits request events. The direct reader
+        # records those itself, so keep the scrolling fallback's chain separate.
+        page.remove_listener("request", on_request)
+        stop_reason = None
+        try:
+            stop_reason = follow_bookmark_pages(page, candidate_pages, templates[-1], previous_head, on_progress)
+        finally:
+            if stop_reason is None:
+                page.on("request", on_request)
+        if stop_reason:
+            records[:] = candidate_pages
+        return stop_reason
+    except (PlaywrightError, KeyError, TypeError, ValueError):
+        # The live endpoint can change. Continue collecting the page's own responses.
+        return None
+
+
 def capture_bookmarks(records, *, cdp_url=None, on_progress=None, previous_head=()):
     with sync_playwright() as playwright:
         browser = playwright.chromium.connect_over_cdp(cdp_url or CDP_URL, timeout=15000)
@@ -510,6 +618,8 @@ def capture_bookmarks(records, *, cdp_url=None, on_progress=None, previous_head=
             raise RuntimeError("没有找到可用的 Chrome 会话。")
         page = browser.contexts[0].new_page()
         pending = {}
+        templates = []
+
         def on_request(request):
             if not is_bookmarks_request(request):
                 return
@@ -518,6 +628,8 @@ def capture_bookmarks(records, *, cdp_url=None, on_progress=None, previous_head=
             pending[request] = record
             try:
                 record["request_cursor"] = get_request_cursor(request)
+                if request.method == "GET":
+                    templates[:] = [request]
             except (ValueError, TypeError, PlaywrightError) as exc:
                 record["error"] = str(exc)[:200]
 
@@ -549,7 +661,10 @@ def capture_bookmarks(records, *, cdp_url=None, on_progress=None, previous_head=
             response = page.goto(BOOKMARKS_URL, wait_until="commit", timeout=60000)
             if response is not None and not response.ok:
                 raise RuntimeError(f"收藏页面加载失败，HTTP {response.status}。")
-            page.wait_for_timeout(8000)
+            try:
+                page.locator(X_PROFILE_LINK).first.wait_for(state="attached", timeout=8000)
+            except PlaywrightError:
+                pass
             account = current_x_account(page)
             history = urlparse(page.url).path.rstrip("/") in {"/i/history", "/i/history/bookmarks"}
             if history and response is not None and not any(
@@ -563,7 +678,13 @@ def capture_bookmarks(records, *, cdp_url=None, on_progress=None, previous_head=
                     records.append({
                         "source": "document_bookmarks", "request_cursor": None, "page": initial_page,
                     })
-            stop_reason = scroll_bookmarks(page, records, pending, previous_head, on_progress, history=history)
+            stop_reason = None
+            if account:
+                stop_reason = try_direct_pagination(
+                    page, records, pending, templates, previous_head, on_progress, on_request,
+                )
+            if stop_reason is None:
+                stop_reason = scroll_bookmarks(page, records, pending, previous_head, on_progress, history=history)
             return stop_reason, account if account == current_x_account(page) else None
         finally:
             for record in pending.values():
