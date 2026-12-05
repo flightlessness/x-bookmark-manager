@@ -103,7 +103,8 @@ class PaginationTests(TestCase):
         browser_context = Mock(pages=[Mock()])
         browser.contexts = [browser_context]
         project = SimpleNamespace(fetch_lock=Lock(), fetch_state={"status": "idle"},
-                                  get_sync_state=lambda: {"status": "idle"})
+                                  get_sync_state=lambda: {"status": "idle"},
+                                  get_delete_job=lambda: {"status": "idle"})
         with TemporaryDirectory() as temp, patch.object(launcher, "notify"), patch.object(
             launcher, "next_command", side_effect=lambda commands: (commands.put(""), commands.put("quit")),
         ), patch.object(launcher, "wait_for_chrome", return_value="http://127.0.0.1:9223"), patch.object(
@@ -130,16 +131,21 @@ class PaginationTests(TestCase):
         self.assertEqual(report["unique_tweet_ids"], ["10", "20"])
         self.assertIsNone(embedded_bookmark_page("<html>No initial state</html>"))
 
-    def test_desktop_waits_for_manual_sync(self):
+    def test_desktop_waits_for_sync_and_background_deletion(self):
         gate = ShutdownGate(None)
         gate.begin()
         state = {"status": "running"}
+        deletion = {"status": "idle"}
         app = SimpleNamespace(
             fetch_lock=Lock(), fetch_state={"status": "idle"}, fetch_resume_event=Event(),
             get_sync_state=lambda: state,
+            get_delete_job=lambda: deletion,
         )
         self.assertFalse(can_close_website(app, gate))
         state["status"] = "completed"
+        deletion["status"] = "running"
+        self.assertFalse(can_close_website(app, gate))
+        deletion["status"] = "completed"
         self.assertTrue(can_close_website(app, gate))
 
     def test_recovered_cursor_does_not_hide_unresolved_or_conflicting_pages(self):
@@ -475,6 +481,146 @@ class AppTests(TestCase):
         self.assertIn("已移动 1 条收藏", moved.get_data(as_text=True))
         html = self.client.get("/?category=uncategorized").get_data(as_text=True)
         self.assertIn("Legacy active", html)
+
+    def test_background_deletion_continues_after_submission_and_stops_at_failure(self):
+        project = self.project
+        for tweet_id in ("121", "122", "123"):
+            database.save_bookmark({"tweet_id": tweet_id})
+        started, resume, finished = Event(), Event(), Event()
+        worker = project.delete_bookmarks_worker
+
+        def remote(tweet_id):
+            if tweet_id == "121":
+                started.set()
+                if not resume.wait(3):
+                    raise RuntimeError("fixture did not resume")
+            else:
+                raise project.XWebError("测试失败")
+
+        def run_worker(ids):
+            try:
+                worker(ids)
+            finally:
+                finished.set()
+
+        form = {"csrf_token": self.csrf, "tweet_id": ["120", "121", "121", "122", "123"]}
+        with (
+            patch.object(project, "delete_job", {"status": "idle"}),
+            patch.object(project, "delete_bookmarks_worker", side_effect=run_worker),
+            patch.object(project, "x_delete_bookmark", side_effect=remote) as cancel,
+        ):
+            response = self.client.post("/delete-bookmarks/start", data=form)
+            try:
+                self.assertEqual(response.status_code, 202)
+                self.assertTrue(started.wait(3))
+                self.assertEqual(self.client.get("/delete-bookmarks/status").json["resolved_ids"], ["120"])
+                self.assertEqual(self.client.post("/delete-bookmarks/start", data=form).status_code, 409)
+                self.assertEqual(self.client.post("/delete-bookmark", data={
+                    "csrf_token": self.csrf, "tweet_id": "123",
+                }, headers={"Accept": "application/json"}).status_code, 409)
+            finally:
+                resume.set()
+                self.assertTrue(finished.wait(3))
+            # Query from a new client after the original submission has returned.
+            result = project.app.test_client().get("/delete-bookmarks/status").json
+            self.assertEqual(result["id"], response.json["id"])
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual(result["resolved_ids"], ["120", "121"])
+            self.assertEqual(result["removed"], 1)
+            self.assertEqual(result["failed_id"], "122")
+            self.assertEqual(result["total"], 4)
+            self.assertEqual([call.args[0] for call in cancel.call_args_list], ["121", "122"])
+            self.assertEqual(database.get_bookmark_ids(), {"122", "123"})
+            self.assertEqual({row["tweet_id"]: row["x_sync_status"] for row in database.get_deleted_bookmarks()},
+                             {"121": "synced", "122": "error"})
+
+    def test_following_import_and_organize_without_changing_bookmarks(self):
+        def archive(*ids):
+            records = [{"following": {"accountId": user_id}} for user_id in ids]
+            return (BytesIO(("window.YTD.following.part0 = " + json.dumps(records)).encode()), "following.js")
+
+        def preview(file):
+            response = self.client.post("/following/preview", data={
+                "csrf_token": self.csrf, "following_file": file,
+            })
+            self.assertEqual(response.status_code, 200)
+            with self.client.session_transaction() as session:
+                token = session["following_preview"]
+            return response.get_data(as_text=True), token
+
+        def confirm(token, complete=False):
+            response = self.client.post("/following/import", data={
+                "csrf_token": self.csrf, "token": token, "complete": "1" if complete else "",
+            })
+            self.assertEqual(response.status_code, 303)
+
+        def edit(**fields):
+            result = self.client.post("/following/edit", data={"csrf_token": self.csrf, **fields})
+            self.assertEqual(result.status_code, 303)
+
+        database.save_bookmark({"tweet_id": "1001", "author_id": "42", "author_name": "有收藏的博主"})
+        html, token = preview(archive("42", "43", "42"))
+        self.assertIn("文件内重复 1 条", html)
+        self.assertNotIn("有收藏的博主", html)
+        self.assertEqual(self.client.get("/following").get_data(as_text=True).count("1 条本地收藏"), 0)
+        confirm(token)
+        for name in ("摄影", "常看"):
+            self.assertEqual(self.client.post("/following/groups", data={
+                "csrf_token": self.csrf, "name": name, "action": "create",
+            }).status_code, 303)
+        groups = self.project.following.accounts_and_groups()[1]
+        for group_id in groups:
+            edit(action="add", user_id=["42"], group_id=group_id)
+        edit(action="notes", user_id="42", account_review="unfollow", note="以前收藏过教程")
+
+        html = self.client.get("/following?q=教程&review=unfollow").get_data(as_text=True)
+        self.assertIn("有收藏的博主", html)
+        self.assertIn('href="/?author=id:42#my-bookmarks"', html)
+        self.assertIn("以前收藏过教程", html)
+        self.assertIn("关注记录", self.client.get("/").get_data(as_text=True))
+
+        _, token = preview(archive("43", "44"))
+        confirm(token)  # Merging a partial import leaves absent records alone.
+        self.assertIn("有收藏的博主", self.client.get("/following").get_data(as_text=True))
+        _, token = preview(archive("43", "44"))
+        confirm(token, complete=True)
+        accounts, _, latest = self.project.following.accounts_and_groups()
+        self.assertEqual(latest["counts"]["missing"], 1)
+        self.assertFalse(accounts["42"]["listed"])
+        self.assertEqual(set(accounts["42"]["groups"]), set(groups))
+        self.assertEqual(accounts["42"]["note"], "以前收藏过教程")
+        self.assertEqual(accounts["42"]["review"], "unfollow")
+        self.assertNotIn("有收藏的博主", self.client.get("/following").get_data(as_text=True))
+        self.assertIn("有收藏的博主", self.client.get("/following?scope=all&change=missing").get_data(as_text=True))
+        self.assertEqual(database.get_bookmark_ids(), {"1001"})
+        _, token = preview(archive("42", "43", "44"))
+        confirm(token, complete=True)
+        self.assertIn("有收藏的博主", self.client.get("/following?scope=all&change=returned").get_data(as_text=True))
+
+    def test_following_preview_validation_and_csv_rename(self):
+        def csv_import(username, complete=False):
+            result = self.client.post("/following/preview", data={
+                "csrf_token": self.csrf, "following_file": (
+                    BytesIO(f"user_id,username,display_name,bio\n51,{username},Author,Cached bio\n".encode()),
+                    "following.csv",
+                ),
+            })
+            self.assertEqual(result.status_code, 200)
+            with self.client.session_transaction() as session:
+                token = session["following_preview"]
+            return self.client.post("/following/import", data={
+                "csrf_token": self.csrf, "token": token, "complete": str(int(complete)),
+            })
+
+        self.assertEqual(csv_import("old", complete=True).status_code, 400)
+        self.assertEqual(csv_import("old").status_code, 303)
+        self.assertEqual(csv_import("new").status_code, 303)
+        self.assertIn("@new", self.client.get("/following?change=renamed").get_data(as_text=True))
+        self.assertIn("Cached bio", self.client.get("/following?q=cached").get_data(as_text=True))
+        self.assertEqual(self.client.post("/following/preview", data={
+            "csrf_token": self.csrf, "following_file": (BytesIO(b"alert('bad')"), "following.js"),
+        }).status_code, 400)
+        self.assertEqual(self.client.post("/following/import", data={"token": "wrong"}).status_code, 400)
 
     def test_bulk_category_move_returns_only_changed_bookmarks(self):
         for tweet_id in ("121", "122", "123"):

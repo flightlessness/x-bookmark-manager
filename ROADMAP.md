@@ -78,7 +78,7 @@
 ```sh
 repo_dir="$PWD"
 test_dir="$(mktemp -d /tmp/x-bookmark-test.XXXXXX)"
-cp app.py database.py bookmark_media.py chrome_control.py lan_access.py x_web.py "$test_dir/"
+cp app.py database.py bookmark_media.py chrome_control.py following.py lan_access.py x_web.py "$test_dir/"
 cp -R scripts templates static "$test_dir/"
 (
   cd "$test_dir" || exit 1

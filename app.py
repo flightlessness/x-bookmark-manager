@@ -15,6 +15,7 @@ from tempfile import NamedTemporaryFile
 from urllib.parse import urlencode
 
 import requests
+import following
 from flask import (
     Flask, abort, redirect, render_template, render_template_string, request, session,
     jsonify, send_from_directory, url_for, Response
@@ -356,6 +357,9 @@ button:disabled { opacity: .45; cursor: not-allowed; }
     border-radius: 12px; box-shadow: 0 3px 14px #0002;
 }
 .bulk-tools button.danger { background: var(--danger); }
+#my-bookmarks:not(:has(.bulk-tools.has-selection)) #delete-job[data-running] {
+    position: sticky; top: 0; z-index: 2;
+}
 .category-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin: 15px 0 10px; }
 .category-tabs a {
     max-width: 100%; padding: 7px 12px; border-radius: 18px; background: var(--chip);
@@ -446,7 +450,7 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 <div class="panel">
     <h1>X 收藏管理器</h1>
     <p class="muted">把散落的收藏，变成自己的视觉化知识库。</p>
-    <p><a href="/trash" style="color:var(--link); text-decoration:none; font-size:14px;">打开回收站 ↗</a> · <a href="{{ url_for('sync_home') }}">同步 X 收藏</a></p>
+    <p><a href="{{ url_for('following_home') }}">我的关注</a> · <a href="/trash" style="color:var(--link); text-decoration:none; font-size:14px;">打开回收站 ↗</a> · <a href="{{ url_for('sync_home') }}">同步 X 收藏</a></p>
     {% if phone_access %}
     <details id="phone-access"{% if request.args.get('phone_access') == '1' %} open{% endif %}>
         <summary>手机局域网访问 · {{ "需密码" if phone_access.password_required else "免密码" }}</summary>
@@ -558,6 +562,10 @@ button:disabled { opacity: .45; cursor: not-allowed; }
         <span class="muted small" id="visible-bookmark-count">{{ bookmarks|length }} 条显示结果</span>
     </div>
     {% if category_message %}<div class="notice" role="status">{{ category_message }}</div>{% endif %}
+    <div class="notice" id="delete-job" data-status-url="{{ url_for('delete_bookmarks_status') }}" hidden>
+        <div id="delete-job-status" role="status"></div>
+        <div id="delete-job-error" hidden></div>
+    </div>
     <form action="/" method="get">
         {% if selected_author %}<input type="hidden" name="author" value="{{ selected_author.key }}">{% endif %}
         {% if selected_category %}<input type="hidden" name="category" value="{{ selected_category }}">{% endif %}
@@ -582,7 +590,7 @@ button:disabled { opacity: .45; cursor: not-allowed; }
     {% endif %}
     {% if bookmarks %}
     <div class="bulk-tools" id="bulk-tools" data-author="{{ selected_author.label if selected_author else '' }}"
-         data-category="{{ selected_category }}" data-url="{{ url_for('delete_bookmark_route') }}" data-csrf="{{ csrf_token }}">
+         data-category="{{ selected_category }}" data-url="{{ url_for('start_delete_bookmarks') }}" data-csrf="{{ csrf_token }}">
         <label><input id="select-all-bookmarks" type="checkbox"> 全选筛选结果</label>
         {% if categories %}
         <form id="move-bookmarks-form" class="category-form category-move" action="{{ url_for('move_bookmarks_to_category') }}" method="post">
@@ -598,7 +606,6 @@ button:disabled { opacity: .45; cursor: not-allowed; }
         <button class="danger" id="bulk-delete" type="button" disabled>取消选中的收藏</button>
         <span id="bulk-status" role="status"></span>
     </div>
-    <ul id="bulk-errors" hidden></ul>
     <div class="grid">
         {% for item in bookmarks %}
         <article class="card" data-bookmark-id="{{ item.tweet_id }}" data-category="{{ item.category_id or 'uncategorized' }}">
@@ -630,6 +637,9 @@ button:disabled { opacity: .45; cursor: not-allowed; }
                         <div class="username">
                             {% if item.author_username %}@{{ item.author_username }}
                             {% else %}作者信息尚未获取{% endif %}
+                            {% if author_group and author_group.key[3:] in following_ids and author_group.key.startswith('id:') %}
+                            · <a href="{{ url_for('following_home', account=author_group.key[3:], scope='all', _anchor='accounts') }}">关注记录</a>
+                            {% endif %}
                         </div>
                     </div>
                 </div>
@@ -661,6 +671,7 @@ button:disabled { opacity: .45; cursor: not-allowed; }
                         {% else %}#{{ item.source_order or item.tweet_id }}{% endif %}
                     </span>
                     <form action="/delete-bookmark" method="post"
+                          data-background-delete
                           data-confirm="确定要从 X 取消收藏这条帖子吗？此操作会同步影响你的 X 账号。"
                           style="margin:0; flex-shrink:0;">
                         <input type="hidden" name="tweet_id"
@@ -1263,6 +1274,7 @@ def render_home(message="", query="", author="", category="", category_message="
         count=count_bookmarks(),
         bookmarks=visible_bookmarks,
         authors=authors,
+        following_ids=following.following_ids(),
         author_by_post={item["tweet_id"]: group for group in authors for item in group["bookmarks"]},
         content_type_names=CONTENT_TYPE_NAMES,
         selected_author=selected_author,
@@ -1542,6 +1554,138 @@ def form_csrf_valid():
     )
 
 
+def following_filters(values):
+    return {key: values[key] for key in ("q", "scope", "group", "review", "change", "account", "page")
+            if values.get(key)}
+
+
+def render_following(preview=None, message="", status=200):
+    filters = following_filters(request.args)
+    accounts, groups, latest = following.accounts_and_groups()
+    authors = bookmark_author_groups(get_all_bookmarks())
+    query = filters.get("q", "").strip().removeprefix("@").casefold()
+    group_id = parse_category_id(filters.get("group", ""))
+    selection = []
+    for item in accounts.values():
+        user_id = item["user_id"]
+        if (filters.get("account") and filters["account"] != user_id
+                or filters.get("scope") != "all" and not item["listed"]
+                or group_id and group_id not in item["groups"]
+                or filters.get("review") and filters["review"] != item["review"]
+                or filters.get("change") and (not latest or item["changed_import"] != latest["id"]
+                                              or item["change_kind"] != filters["change"])):
+            continue
+        author = authors.get(f"id:{user_id}")
+        item["username"] = item["username"] or (author["username"] if author else "")
+        item["label"] = item["display_name"] or (author["name"] if author else "") or (
+            f'@{item["username"]}' if item["username"] else f"X 用户 {user_id}"
+        )
+        if query and not any(query in item[key].casefold() for key in ("label", "username", "bio", "note", "user_id")):
+            continue
+        item["bookmark_count"] = len(author["bookmarks"]) if author else 0
+        item["avatar"] = next((post["author_avatar"] for post in author["bookmarks"] if post["author_avatar"]), "") if author else ""
+        selection.append(item)
+    selection.sort(key=lambda item: (-item["bookmark_count"], item["label"].casefold(), item["user_id"]))
+    page_size = 40
+    pages = max(1, (len(selection) + page_size - 1) // page_size)
+    page = min(pages, max(1, request.args.get("page", 1, type=int)))
+    page_accounts = selection[(page - 1) * page_size: page * page_size]
+    for item in page_accounts:
+        avatar = cached_image_name(item["avatar"])
+        item["avatar"] = url_for("bookmark_image", name=avatar) if avatar else ""
+    return render_template(
+        "following.html", preview=preview, message=message or request.args.get("message", ""),
+        accounts=page_accounts, matches=len(selection),
+        listed=sum(item["listed"] for item in accounts.values()), groups=groups, latest=latest,
+        filters=filters, page=page, pages=pages, reviews=following.REVIEWS, changes=following.CHANGES,
+        csrf_token=get_csrf_token(),
+    ), status
+
+
+@app.get("/following")
+def following_home():
+    return render_following()
+
+
+@app.post("/following/preview")
+def following_preview():
+    request.max_content_length = following.MAX_IMPORT_BYTES + 128 * 1024
+    if not form_csrf_valid():
+        abort(400)
+    try:
+        files = [file for file in request.files.getlist("following_file") if file.filename]
+        payload = following.read_following_files(files)
+        token, counts = following.stage_import(payload, session.get("following_preview"))
+    except following.ImportError as exc:
+        return render_following(message=str(exc), status=400)
+    session["following_preview"] = token
+    return render_following(preview={
+        "token": token, "counts": counts, "total": len(payload["accounts"]),
+        "can_compare": payload["can_compare"], "duplicates": payload["duplicates"],
+    })
+
+
+@app.post("/following/import")
+def following_import():
+    if not form_csrf_valid():
+        abort(400)
+    token = request.form.get("token")
+    if not token or token != session.get("following_preview"):
+        return render_following(message="请重新预览关注文件。", status=400)
+    try:
+        following.confirm_import(token, request.form.get("complete") == "1")
+    except following.ImportError as exc:
+        return render_following(message=str(exc), status=400)
+    session.pop("following_preview", None)
+    return redirect(url_for("following_home", message="已导入关注清单。"), code=303)
+
+
+@app.post("/following/groups")
+def following_group_action():
+    if not form_csrf_valid():
+        abort(400)
+    name = request.form.get("name", "").strip()
+    action = request.form.get("action")
+    group_id = parse_category_id(request.form.get("group_id", ""))
+    if action not in {"create", "rename", "delete"} or (action != "create" and not group_id):
+        abort(400)
+    if action != "delete" and not 1 <= len(name) <= 80:
+        abort(400)
+    try:
+        if action == "create":
+            following.create_group(name)
+        elif not following.update_group(group_id, None if action == "delete" else name):
+            return redirect(url_for("following_home", message="分组已不存在。"), code=303)
+    except sqlite3.IntegrityError:
+        return redirect(url_for("following_home", message="这个分组名称已经存在。"), code=303)
+    return redirect(url_for("following_home", message="已保存分组。"), code=303)
+
+
+@app.post("/following/edit")
+def following_edit():
+    if not form_csrf_valid():
+        abort(400)
+    ids = list(dict.fromkeys(request.form.getlist("user_id")))
+    action = request.form.get("action")
+    review = request.form.get("account_review" if action == "notes" else "batch_review")
+    note = request.form.get("note", "").strip()
+    group_id = parse_category_id(request.form.get("group_id", ""))
+    if any(not following.USER_ID.fullmatch(value) for value in ids):
+        abort(400)
+    filters = following_filters(request.form)
+    if not ids:
+        return redirect(url_for("following_home", **filters, message="请先勾选博主。", _anchor="accounts"), code=303)
+    if action not in {"add", "remove", "review", "notes"} or (
+        action in {"review", "notes"} and review not in following.REVIEWS
+    ) or (action in {"add", "remove"} and not group_id) or (
+        action == "notes" and (len(ids) != 1 or len(note) > 2000)
+    ):
+        abort(400)
+    saved = following.edit_accounts(ids, action, group_id=group_id, review=review, note=note)
+    message = "已保存。" if saved else "请选择有效的分组。"
+    return redirect(url_for("following_home", **filters, message=message, _anchor="accounts"), code=303)
+
+
 def render_sync(message="", preview=None, confirmation=None):
     return render_template(
         "bookmark_sync.html",
@@ -1740,6 +1884,81 @@ def remove_one_bookmark(tweet_id):
 
 
 delete_lock = threading.Lock()
+delete_job_lock = threading.Lock()
+delete_job = {"status": "idle"}
+
+
+def get_delete_job():
+    with delete_job_lock:
+        return delete_job | {"resolved_ids": list(delete_job.get("resolved_ids", ()))}
+
+
+def delete_bookmarks_worker(tweet_ids):
+    removed = 0
+    failure = ""
+    failed_id = None
+    try:
+        for tweet_id in tweet_ids:
+            failed_id = tweet_id
+            message, status = remove_one_bookmark(tweet_id)
+            if status not in {200, 404}:
+                failure = message
+                break
+            removed += status == 200
+            with delete_job_lock:
+                delete_job["resolved_ids"].append(tweet_id)
+                delete_job["removed"] = removed
+            failed_id = None
+    except Exception:
+        app.logger.exception("后台取消收藏失败")
+        failure = "取消收藏时发生错误，请先核对 X 和本地的收藏状态。"
+    finally:
+        with delete_job_lock:
+            delete_job.update(status="failed" if failure else "completed", failed_id=failed_id, error=failure)
+            delete_lock.release()
+
+
+@app.get("/delete-bookmarks/status")
+def delete_bookmarks_status():
+    job = get_delete_job()
+    if job["resolved_ids"]:
+        job["bookmark_count"] = count_bookmarks()
+        job["category_counts"] = {
+            str(key) if key is not None else "uncategorized": count
+            for key, count in get_bookmark_category_counts().items()
+        }
+    response = jsonify(job)
+    response.cache_control.no_store = True
+    return response
+
+
+@app.post("/delete-bookmarks/start")
+def start_delete_bookmarks():
+    global delete_job
+    if not form_csrf_valid():
+        return jsonify(message="请求验证失败，请刷新页面后重试。"), 400
+
+    tweet_ids = list(dict.fromkeys(request.form.getlist("tweet_id")))
+    if not tweet_ids or any(not re.fullmatch(r"[0-9]{1,20}", tweet_id) for tweet_id in tweet_ids):
+        return jsonify(message="请选择有效的收藏后重试。"), 400
+
+    with delete_job_lock:
+        if not delete_lock.acquire(blocking=False):
+            return jsonify(message="已有取消收藏正在处理，请稍后再提交。"), 409
+        previous_job = delete_job
+        job_id = secrets.token_hex(12)
+        try:
+            delete_job = {
+                "id": job_id, "status": "running", "total": len(tweet_ids),
+                "removed": 0, "resolved_ids": [], "failed_id": None, "error": "",
+            }
+            threading.Thread(target=delete_bookmarks_worker, args=(tweet_ids,), daemon=True).start()
+        except Exception:
+            delete_job = previous_job
+            delete_lock.release()
+            app.logger.exception("无法启动后台取消收藏")
+            return jsonify(message="无法启动后台取消收藏，请重试。"), 500
+    return jsonify(id=job_id, message="已提交给 Mac 后台处理，可以离开此页。"), 202
 
 
 @app.route("/delete-bookmark", methods=["POST"])

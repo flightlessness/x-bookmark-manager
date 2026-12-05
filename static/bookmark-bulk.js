@@ -1,4 +1,12 @@
 let bulkActionRunning = false;
+let deleteJobRunning = false;
+const deleteJobPanel = document.getElementById("delete-job");
+const deleteJobStatus = document.getElementById("delete-job-status");
+const deleteJobError = document.getElementById("delete-job-error");
+let deleteJobTimer;
+let deleteJobRead = 0;
+let lastDeleteJobId;
+let watchedDeleteJobId;
 
 const bulkTools = document.getElementById("bulk-tools");
 if (bulkTools) {
@@ -7,7 +15,6 @@ if (bulkTools) {
     const moveForm = document.getElementById("move-bookmarks-form");
     const moveSelected = document.getElementById("move-selected");
     const bulkStatus = document.getElementById("bulk-status");
-    const bulkErrors = document.getElementById("bulk-errors");
     const categoryCounts = document.querySelectorAll("[data-category-count]");
     const choices = () => Array.from(document.querySelectorAll(".select-bookmark"));
 
@@ -17,23 +24,20 @@ if (bulkTools) {
         selectAll.checked = selected > 0 && selected === cards.length;
         selectAll.indeterminate = selected > 0 && selected < cards.length;
         selectAll.disabled = bulkActionRunning || cards.length === 0;
-        bulkDelete.disabled = bulkActionRunning || selected === 0;
+        bulkDelete.disabled = bulkActionRunning || deleteJobRunning || selected === 0;
+        document.querySelectorAll("form[data-background-delete] button").forEach(button => {
+            button.disabled = bulkActionRunning || deleteJobRunning;
+        });
         bulkDelete.textContent = selected ? `取消选中的收藏（${selected}）` : "取消选中的收藏";
-        if (moveSelected) moveSelected.disabled = bulkDelete.disabled;
+        if (moveSelected) moveSelected.disabled = bulkActionRunning || selected === 0;
         bulkTools.classList.toggle("has-selection", selected > 0 || bulkActionRunning);
     }
 
     function setRunning(running) {
         bulkActionRunning = running;
-        document.querySelectorAll(".card-footer form button, .card-category form button, .select-bookmark")
+        document.querySelectorAll(".card-category form button, .select-bookmark")
             .forEach(control => { control.disabled = running; });
         updateSelection();
-    }
-
-    function showResultCount() {
-        const count = choices().length;
-        document.getElementById("visible-bookmark-count").textContent = `${count} 条显示结果`;
-        document.getElementById("empty-bookmarks").hidden = count !== 0;
     }
 
     choices().forEach(input => input.addEventListener("change", updateSelection));
@@ -42,6 +46,7 @@ if (bulkTools) {
         updateSelection();
     });
     updateSelection();
+    bulkTools.addEventListener("delete-job-updated", updateSelection);
 
     moveForm?.addEventListener("submit", async event => {
         event.preventDefault();
@@ -52,7 +57,6 @@ if (bulkTools) {
         const destinationName = moveForm.elements.destination.selectedOptions[0].textContent.trim();
         setRunning(true);
         bulkStatus.textContent = "正在移动收藏…";
-        bulkErrors.hidden = true;
         try {
             const response = await fetch(moveForm.action, {
                 method: "POST", headers: {Accept: "application/json"}, body: new URLSearchParams(formData),
@@ -95,58 +99,134 @@ if (bulkTools) {
         }
     });
 
-    bulkDelete.addEventListener("click", async () => {
-        if (bulkActionRunning) return;
+    async function submitDeletion(tweetIds, message) {
+        if (!deleteJobPanel) {
+            bulkStatus.textContent = "请重新启动 Mac 上的收藏管理器，再提交后台任务。";
+            return;
+        }
+        if (bulkActionRunning || deleteJobRunning || !tweetIds.length || !await showBookmarkDialog(message)) return;
+
+        setRunning(true);
+        bulkStatus.textContent = "正在提交取消收藏…";
+        try {
+            const body = new URLSearchParams({csrf_token: bulkTools.dataset.csrf});
+            tweetIds.forEach(id => body.append("tweet_id", id));
+            const response = await fetch(bulkTools.dataset.url, {
+                method: "POST", headers: {Accept: "application/json"}, body,
+                keepalive: body.toString().length < 60000,
+            });
+            const result = await response.json();
+            bulkStatus.textContent = result.message;
+            if (response.ok) {
+                deleteJobRunning = true;
+                watchedDeleteJobId = result.id;
+                deleteJobPanel.hidden = false;
+                deleteJobPanel.toggleAttribute("data-running", true);
+                deleteJobStatus.textContent = result.message;
+                deleteJobError.hidden = true;
+            }
+        } catch {
+            bulkStatus.textContent = "未能确认任务是否提交，请先查看后台进度。";
+        } finally {
+            setRunning(false);
+            refreshDeleteStatus();
+        }
+    }
+
+    bulkDelete.addEventListener("click", () => {
         const selected = choices().filter(input => input.checked);
         const author = bulkTools.dataset.author;
         const scope = author ? ` ${author} 的 ` : " ";
-        if (!selected.length || !await showBookmarkDialog(
-            `从 X 取消${scope}${selected.length} 条选中的收藏？成功项会移入本地回收站。`
-        )) return;
+        submitDeletion(selected.map(input => input.value),
+            `从 X 取消${scope}${selected.length} 条选中的收藏？成功项会移入本地回收站。`);
+    });
 
-        setRunning(true);
-        bulkErrors.replaceChildren();
-        bulkErrors.hidden = true;
-        let removed = 0;
-        let skipped = 0;
-        let attempted = 0;
-        let stopped = false;
+    document.querySelectorAll("form[data-background-delete]").forEach(form => {
+        form.addEventListener("submit", event => {
+            event.preventDefault();
+            submitDeletion([form.elements.tweet_id.value], form.dataset.confirm);
+        });
+    });
+}
 
-        try {
-            for (const input of selected) {
-                attempted++;
-                bulkStatus.textContent = `正在处理 ${attempted} / ${selected.length}，请保持此页打开。`;
-                const response = await fetch(bulkTools.dataset.url, {
-                    method: "POST",
-                    headers: {Accept: "application/json"},
-                    body: new URLSearchParams({tweet_id: input.value, csrf_token: bulkTools.dataset.csrf}),
-                });
-                const result = await response.json();
-                if (!response.ok && response.status !== 404) {
-                    throw new Error(`帖子 ${input.value} · ${result.message}`);
-                }
-                if (response.ok) removed++;
-                else skipped++;
+async function refreshDeleteStatus() {
+    clearTimeout(deleteJobTimer);
+    const read = ++deleteJobRead;
+    let refreshAgain = deleteJobRunning || Boolean(watchedDeleteJobId);
+    try {
+        const response = await fetch(deleteJobPanel.dataset.statusUrl, {cache: "no-store"});
+        if (!response.ok) return;
+        const job = await response.json();
+        if (read !== deleteJobRead) return;
 
-                const card = input.closest(".card");
-                const count = Array.from(categoryCounts).find(entry => entry.dataset.categoryCount === card.dataset.category);
-                if (count) count.textContent = Math.max(0, Number(count.textContent) - 1);
-                card.remove();
-            }
-        } catch (error) {
-            stopped = true;
-            const item = document.createElement("li");
-            item.textContent = error.message;
-            bulkErrors.append(item);
-            bulkErrors.hidden = false;
-        } finally {
-            const remaining = selected.length - attempted;
-            const outcome = stopped ? "批量取消已停止，1 条失败或待确认。" : "批量取消完成。";
-            bulkStatus.textContent = `${outcome}成功 ${removed} 条，已不在本地 ${skipped} 条，未执行 ${remaining} 条。`;
-            const total = document.querySelector(".count");
-            total.textContent = Math.max(0, Number(total.textContent) - removed - skipped);
-            showResultCount();
-            setRunning(false);
+        deleteJobRunning = job.status === "running";
+        deleteJobPanel.toggleAttribute("data-running", deleteJobRunning);
+        if (job.status === "idle") {
+            deleteJobPanel.hidden = true;
+            watchedDeleteJobId = null;
+            lastDeleteJobId = null;
+            refreshAgain = false;
+            return;
         }
+
+        if (deleteJobRunning || (lastDeleteJobId !== undefined && lastDeleteJobId !== job.id)) {
+            watchedDeleteJobId = job.id;
+        }
+        lastDeleteJobId = job.id;
+        const resolved = job.resolved_ids.length;
+        const failed = job.status === "failed";
+        const remaining = job.total - resolved - Number(failed);
+        deleteJobPanel.hidden = false;
+        deleteJobError.hidden = !failed;
+        if (failed) {
+            deleteJobError.textContent = job.failed_id ? `帖子 ${job.failed_id} · ${job.error}` : job.error;
+        }
+        const summary = deleteJobRunning
+            ? `已处理 ${resolved} / ${job.total} 条。可以离开此页，Mac 会继续处理。`
+            : `${failed ? "取消收藏已停止。" : "取消收藏完成。"}成功 ${job.removed} 条，已不在本地 ${resolved - job.removed} 条，未处理 ${remaining} 条。`;
+        if (deleteJobStatus.textContent !== summary) deleteJobStatus.textContent = summary;
+
+        if (watchedDeleteJobId === job.id && !bulkActionRunning) {
+            if (resolved) applyDeletedBookmarks(job);
+            if (!deleteJobRunning) {
+                watchedDeleteJobId = null;
+                const submission = document.getElementById("bulk-status");
+                if (submission?.textContent.startsWith("已提交给 Mac")) submission.textContent = "";
+            }
+        }
+        refreshAgain = deleteJobRunning || watchedDeleteJobId === job.id;
+    } catch {
+        // Polling failure does not interrupt the Mac task.
+        refreshAgain = true;
+    } finally {
+        if (read === deleteJobRead) {
+            bulkTools?.dispatchEvent(new Event("delete-job-updated"));
+            if (refreshAgain && !document.hidden) deleteJobTimer = setTimeout(refreshDeleteStatus, 2000);
+        }
+    }
+}
+
+function applyDeletedBookmarks(job) {
+    const resolved = new Set(job.resolved_ids);
+    document.querySelectorAll("[data-bookmark-id]").forEach(card => {
+        if (resolved.has(card.dataset.bookmarkId)) card.remove();
+    });
+    showResultCount();
+    document.querySelector(".count").textContent = job.bookmark_count;
+    document.querySelectorAll("[data-category-count]").forEach(entry => {
+        entry.textContent = job.category_counts[entry.dataset.categoryCount] ?? 0;
+    });
+}
+
+function showResultCount() {
+    const count = document.querySelectorAll(".select-bookmark").length;
+    document.getElementById("visible-bookmark-count").textContent = `${count} 条显示结果`;
+    document.getElementById("empty-bookmarks").hidden = count !== 0;
+}
+
+if (deleteJobPanel) {
+    window.addEventListener("pageshow", refreshDeleteStatus);
+    document.addEventListener("visibilitychange", () => {
+        if (!document.hidden) refreshDeleteStatus();
     });
 }

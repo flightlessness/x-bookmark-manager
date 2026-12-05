@@ -102,14 +102,14 @@ def job_status(project, finish_paused=False):
         if finish_paused and state["status"] == "paused":
             project.fetch_state["status"] = "running"
             project.fetch_resume_event.set()
-    return state, project.get_sync_state()["status"] == "running"
+    return state, project.get_sync_state()["status"] == "running", project.get_delete_job()["status"] == "running"
 
 
 def can_close_website(project, gate):
     if not gate.drained():
         return False
-    fetch, syncing = job_status(project, finish_paused=True)
-    return fetch["status"] not in RUNNING_FETCH and not syncing
+    fetch, syncing, deleting = job_status(project, finish_paused=True)
+    return fetch["status"] not in RUNNING_FETCH and not syncing and not deleting
 
 
 def signed_in(page):
@@ -208,11 +208,13 @@ def run(repo, support, log, BrowserError, sync_playwright):
                 if quitting:
                     if collector is None and can_close_website(project, gate):
                         break
-                    state, syncing = job_status(project, finish_paused=True)
+                    state, syncing, deleting = job_status(project, finish_paused=True)
                     if collector is not None:
                         note = "正在退出：等待 X 收藏采集写完报告…"
                     elif syncing:
                         note = "正在退出：等待 X 收藏同步完成…"
+                    elif deleting:
+                        note = "正在退出：等待取消收藏完成…"
                     elif state["status"] in RUNNING_FETCH:
                         note = f"正在退出：等待帖子信息保存（{state['processed']} / {state['total']}）…"
                     else:

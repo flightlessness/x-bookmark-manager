@@ -40,6 +40,50 @@ def init_db():
     with database_session() as conn:
         conn.execute("BEGIN IMMEDIATE")
         conn.execute("""
+            CREATE TABLE IF NOT EXISTS following_accounts (
+                user_id TEXT PRIMARY KEY NOT NULL,
+                username TEXT NOT NULL DEFAULT '',
+                display_name TEXT NOT NULL DEFAULT '',
+                bio TEXT NOT NULL DEFAULT '',
+                note TEXT NOT NULL DEFAULT '',
+                review TEXT NOT NULL DEFAULT 'unreviewed'
+                    CHECK (review IN ('unreviewed', 'keep', 'unfollow')),
+                listed INTEGER NOT NULL DEFAULT 1 CHECK (listed IN (0, 1)),
+                changed_import INTEGER,
+                change_kind TEXT
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS following_groups (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                name_key TEXT NOT NULL UNIQUE
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS following_group_members (
+                user_id TEXT NOT NULL REFERENCES following_accounts(user_id) ON DELETE CASCADE,
+                group_id INTEGER NOT NULL REFERENCES following_groups(id) ON DELETE CASCADE,
+                PRIMARY KEY (user_id, group_id)
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS following_imports (
+                id INTEGER PRIMARY KEY,
+                imported_at TEXT NOT NULL,
+                complete INTEGER NOT NULL,
+                counts TEXT NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS following_import_previews (
+                token TEXT PRIMARY KEY NOT NULL,
+                created_at INTEGER NOT NULL,
+                base_import INTEGER NOT NULL,
+                payload TEXT NOT NULL
+            )
+        """)
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS lan_access_settings (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 password_required INTEGER NOT NULL CHECK (password_required IN (0, 1))

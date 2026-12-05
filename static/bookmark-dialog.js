@@ -25,6 +25,7 @@ function showBookmarkDialog(message, confirmation = true) {
 }
 
 document.addEventListener("submit", async event => {
+    if (event.defaultPrevented) return;
     const form = event.target;
     const submitter = event.submitter;
     const message = submitter?.dataset.confirm || form.dataset.confirm;
