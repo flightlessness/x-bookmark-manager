@@ -42,6 +42,7 @@ from database import (
     get_bookmark_categories, create_bookmark_category, rename_bookmark_category,
     delete_bookmark_category, assign_bookmark_category, get_bookmark_category_counts,
     lan_password_required, set_lan_password_required,
+    CONTENT_TYPE_NAMES,
 )
 
 load_dotenv()
@@ -159,11 +160,10 @@ def fetch_one_metadata(item):
         )
         media_type = first_media.get("type", "")
 
-    if not media_type:
-        if media.get("videos"):
-            media_type = "video"
-        elif media.get("photos"):
-            media_type = "photo"
+    if media.get("videos") or any(entry.get("type") in {"video", "gif", "animated_gif"} for entry in media_items):
+        media_type = "video"
+    elif not media_type and media.get("photos"):
+        media_type = "photo"
 
     update_data = {
         "text": status.get("text") or item.get("text") or article.get("preview_text") or "",
@@ -286,83 +286,85 @@ HTML = """
 body {
     font-family: -apple-system, BlinkMacSystemFont, sans-serif;
     max-width: 1180px; margin: 35px auto; padding: 18px;
-    background: #f5f5f5; color: #222;
+    background: var(--page); color: var(--text);
 }
 .panel {
-    background: white; padding: 25px; border-radius: 17px;
+    background: var(--surface); padding: 25px; border-radius: 17px;
     box-shadow: 0 4px 24px #0000000d; margin-bottom: 20px;
 }
 h1 { margin-top: 0; } h2 { margin-top: 0; }
-.muted { color: #777; }
+.muted { color: var(--muted); }
 .count { font-size: 42px; font-weight: 700; margin: 10px 0; }
 textarea, input[type=text], select {
-    width: 100%; padding: 13px; border: 1px solid #ddd;
-    border-radius: 10px; font-size: 14px; background: white;
+    width: 100%; padding: 13px; border: 1px solid var(--border);
+    border-radius: 10px; font-size: 14px; background: var(--surface);
 }
 textarea { min-height: 150px; font-family: monospace; resize: vertical; }
 button {
-    background: #111; color: white; border: 0; padding: 12px 19px;
+    background: var(--button); color: var(--button-text); border: 0; padding: 12px 19px;
     border-radius: 24px; font-size: 14px; cursor: pointer; margin: 10px 7px 0 0;
 }
-button:hover { background: #444; }
-button.secondary { background: #666; }
+button:hover { background: var(--hover); }
+button.secondary { background: var(--secondary); }
 button:disabled { opacity: .45; cursor: not-allowed; }
 .notice {
-    padding: 13px; background: #f0f5ff; border-radius: 10px;
+    padding: 13px; background: var(--notice); border-radius: 10px;
     margin: 15px 0; line-height: 1.6;
 }
-.stats { display: flex; flex-wrap: wrap; gap: 18px; color: #666; font-size: 13px; margin: 12px 0; }
+.stats { display: flex; flex-wrap: wrap; gap: 18px; color: var(--muted); font-size: 13px; margin: 12px 0; }
 .grid {
     display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr));
     align-items: start; gap: 17px; margin-top: 20px;
 }
 .card {
-    background: white; border: 1px solid #eee; border-radius: 14px;
+    background: var(--surface); border: 1px solid var(--line); border-radius: 14px;
     overflow: hidden; min-width: 0; transition: box-shadow .2s;
 }
 .card:hover { box-shadow: 0 5px 20px #00000012; }
-.cover { width: 100%; height: auto; display: block; background: #eee; }
+.cover { width: 100%; height: auto; display: block; background: var(--line); }
 .no-cover {
     height: 150px; display: flex; align-items: center; justify-content: center;
-    color: #999; background: #f0f0f0; font-size: 14px;
+    color: var(--quiet); background: var(--chip); font-size: 14px;
 }
 .card-body { padding: 15px; }
 .author { display: flex; align-items: center; gap: 9px; margin-bottom: 12px; min-width: 0; }
-.avatar { width: 36px; height: 36px; border-radius: 50%; object-fit: cover; background: #eee; flex-shrink: 0; }
+.avatar { width: 36px; height: 36px; border-radius: 50%; object-fit: cover; background: var(--line); flex-shrink: 0; }
+.author-avatar-link { display: block; flex-shrink: 0; border-radius: 50%; }
+.author-avatar-link .avatar { display: block; }
 .author-info { min-width: 0; }
 .author-name { font-size: 14px; font-weight: 650; overflow-wrap: anywhere; }
-.username { font-size: 12px; color: #888; overflow-wrap: anywhere; }
+.username { font-size: 12px; color: var(--subtle); overflow-wrap: anywhere; }
 .post-text {
     font-size: 14px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere;
     display: -webkit-box; -webkit-line-clamp: 5; -webkit-box-orient: vertical;
     overflow: hidden; min-height: 70px;
 }
 .card-footer {
-    margin-top: 13px; padding-top: 11px; border-top: 1px solid #eee;
+    margin-top: 13px; padding-top: 11px; border-top: 1px solid var(--line);
     display: flex; justify-content: space-between; gap: 8px; align-items: center;
 }
-.card a { color: #1769aa; text-decoration: none; font-size: 13px; }
+.card a { color: var(--link); text-decoration: none; font-size: 13px; }
 .card a:hover { text-decoration: underline; }
-.small { font-size: 12px; color: #999; }
+.small { font-size: 12px; color: var(--quiet); }
 .topline { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
 .author-filter { display: flex; align-items: center; gap: 8px; margin: 14px 0; }
 .author-filter select { flex: 1; min-width: 0; }
 .author-filter button, .bulk-tools button { margin: 0; }
 .bulk-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 14px 0; padding: 8px; }
 .bulk-tools.has-selection {
-    position: sticky; top: 0; z-index: 2; background: white;
+    position: sticky; top: 0; z-index: 2; background: var(--surface);
     border-radius: 12px; box-shadow: 0 3px 14px #0002;
 }
-.bulk-tools button.danger { background: #a32626; }
+.bulk-tools button.danger { background: var(--danger); }
 .category-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin: 15px 0 10px; }
 .category-tabs a {
-    max-width: 100%; padding: 7px 12px; border-radius: 18px; background: #f0f0f0;
-    color: #333; font-size: 13px; text-decoration: none; overflow-wrap: anywhere;
+    max-width: 100%; padding: 7px 12px; border-radius: 18px; background: var(--chip);
+    color: var(--chip-text); font-size: 13px; text-decoration: none; overflow-wrap: anywhere;
 }
-.category-tabs a[aria-current="page"] { background: #111; color: white; }
+.category-tabs a[aria-current="page"] { background: var(--button); color: var(--button-text); }
 .category-tabs span { opacity: .75; }
 .category-manager { margin: 0 0 14px; }
-.category-manager summary, .card-category summary { color: #1769aa; font-size: 13px; cursor: pointer; overflow-wrap: anywhere; }
+.category-manager summary, .card-category summary { color: var(--link); font-size: 13px; cursor: pointer; overflow-wrap: anywhere; }
 .category-form { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
 .category-form input[type="text"], .category-form select { min-width: 0; padding: 8px; }
 .category-form button { margin: 0; flex-shrink: 0; padding: 8px 11px; font-size: 13px; }
@@ -370,15 +372,15 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .category-move { margin: 0; max-width: 100%; }
 .select-card { display: flex; align-items: center; gap: 7px; padding: 9px 12px; font-size: 13px; }
 .progress-track {
-    height: 13px; background: #ececec; border-radius: 99px;
+    height: 13px; background: var(--track); border-radius: 99px;
     overflow: hidden; margin: 16px 0 9px;
 }
 .progress-fill {
-    height: 100%; width: 0%; background: #222; border-radius: 99px;
+    height: 100%; width: 0%; background: var(--text); border-radius: 99px;
     transition: width .25s ease;
 }
 .fetch-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; }
-.progress-meta { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; font-size: 13px; color: #666; }
+.progress-meta { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; font-size: 13px; color: var(--muted); }
 @media (max-width: 600px) {
     body {
         margin: 8px auto;
@@ -436,13 +438,15 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 
 }
 </style>
+{% include 'bookmark_theme_head.html' %}
 </head>
 <body>
+{% include 'bookmark_theme_control.html' %}
 
 <div class="panel">
     <h1>X 收藏管理器</h1>
     <p class="muted">把散落的收藏，变成自己的视觉化知识库。</p>
-    <p><a href="/trash" style="color:#1769aa; text-decoration:none; font-size:14px;">打开回收站 ↗</a> · <a href="{{ url_for('sync_home') }}">同步 X 收藏</a></p>
+    <p><a href="/trash" style="color:var(--link); text-decoration:none; font-size:14px;">打开回收站 ↗</a> · <a href="{{ url_for('sync_home') }}">同步 X 收藏</a></p>
     {% if phone_access %}
     <details id="phone-access"{% if request.args.get('phone_access') == '1' %} open{% endif %}>
         <summary>手机局域网访问 · {{ "需密码" if phone_access.password_required else "免密码" }}</summary>
@@ -506,22 +510,22 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 <details class="panel">
     <summary style="display:flex; justify-content:space-between; align-items:center; gap:10px; cursor:pointer; list-style:none;">
         <span style="font-size:18px; font-weight:650;">获取失败的帖子（{{ failed_bookmarks|length }}）</span>
-        <span style="font-size:13px; color:#1769aa; white-space:nowrap;">展开 / 收起 ▾</span>
+        <span style="font-size:13px; color:var(--link); white-space:nowrap;">展开 / 收起 ▾</span>
     </summary>
     <p class="muted">
         删除、私密或暂时无法访问的帖子也可能出现在这里。可单条重试，也可使用上方的自动重试。
     </p>
     {% for item in failed_bookmarks %}
-    <div style="padding:14px 0; border-bottom:1px solid #eee;">
+    <div style="padding:14px 0; border-bottom:1px solid var(--line);">
         <div style="font-weight:600; margin-bottom:6px;">Tweet ID：{{ item.tweet_id }}</div>
         <div class="muted" style="font-size:13px; margin-bottom:6px;">
             最近失败：{% if item.metadata_failed_at %}<time datetime="{{ item.metadata_failed_at }}">{{ item.metadata_failed_at | local_datetime }}</time>{% else %}时间未记录{% endif %}
         </div>
-        <div style="font-size:13px; color:#b45309; margin-bottom:8px; overflow-wrap:anywhere;">
+        <div style="font-size:13px; color:var(--amber); margin-bottom:8px; overflow-wrap:anywhere;">
             失败原因：{{ item.metadata_error or '未知错误' }}
         </div>
         <div style="display:flex; flex-wrap:wrap; gap:14px; align-items:center;">
-            <a {{ x_post_attrs(item) }} style="color:#1769aa; font-size:13px;">打开原帖 ↗</a>
+            <a {{ x_post_attrs(item) }} style="color:var(--link); font-size:13px;">打开原帖 ↗</a>
             {{ x_post_web_fallback(item) }}
             <form action="/retry-one" method="post" style="margin:0;">
                 <input type="hidden" name="tweet_id" value="{{ item.tweet_id }}">
@@ -534,7 +538,7 @@ button:disabled { opacity: .45; cursor: not-allowed; }
     <div style="display:flex; justify-content:flex-end; padding-top:14px;">
         <button type="button"
                 onclick="const d=this.closest('details'); d.open=false; d.scrollIntoView({behavior:'smooth', block:'start'});"
-                style="margin:0; background:#f0f4f8; color:#1769aa; border:1px solid #d9e2ec;">
+                style="margin:0; background:var(--soft-blue); color:var(--link); border:1px solid var(--blue-border);">
             收起失败列表 ↑
         </button>
     </div>
@@ -612,9 +616,15 @@ button:disabled { opacity: .45; cursor: not-allowed; }
             {% endif %}
             <div class="card-body">
                 <div class="author">
+                    {% set author_group = author_by_post.get(item.tweet_id) %}
+                    {% if author_group %}
+                    <a class="author-avatar-link" href="{{ url_for('index', author=author_group.key, _anchor='my-bookmarks') }}"
+                       aria-label="查看 {{ author_group.label }} 的全部收藏">
+                    {% endif %}
                     {% if item.author_avatar %}
                         <img class="avatar" src="{{ item.author_avatar | local_image }}" alt="作者头像" loading="lazy">
                     {% else %}<div class="avatar"></div>{% endif %}
+                    {% if author_group %}</a>{% endif %}
                     <div class="author-info">
                         <div class="author-name">{{ item.author_name or '未知作者' }}</div>
                         <div class="username">
@@ -647,9 +657,7 @@ button:disabled { opacity: .45; cursor: not-allowed; }
                     <a {{ x_post_attrs(item) }}>在 X 查看原帖 ↗</a>
                     {{ x_post_web_fallback(item) }}
                     <span class="small">
-                        {% if item.media_type == 'video' %}视频
-                        {% elif item.media_type == 'photo' %}图片
-                        {% elif item.metadata_status == 'success' %}文字
+                        {% if item.content_type %}{{ content_type_names[item.content_type] }}
                         {% else %}#{{ item.source_order or item.tweet_id }}{% endif %}
                     </span>
                     <form action="/delete-bookmark" method="post"
@@ -663,7 +671,7 @@ button:disabled { opacity: .45; cursor: not-allowed; }
                         {% if selected_author %}<input type="hidden" name="author" value="{{ selected_author.key }}">{% endif %}
                         {% if selected_category %}<input type="hidden" name="category" value="{{ selected_category }}">{% endif %}
                         <button type="submit" disabled
-                                style="background:#a32626; margin:0; padding:7px 12px; font-size:12px;">
+                                style="background:var(--danger); margin:0; padding:7px 12px; font-size:12px;">
                             取消收藏
                         </button>
                     </form>
@@ -796,19 +804,19 @@ body {
     max-width: 1180px;
     margin: 35px auto;
     padding: 18px;
-    background: #f5f5f5;
-    color: #222;
+    background: var(--page);
+    color: var(--text);
 }
 .panel {
-    background: white;
+    background: var(--surface);
     padding: 25px;
     border-radius: 17px;
     box-shadow: 0 4px 24px #0000000d;
     margin-bottom: 20px;
 }
 h1 { margin-top: 0; }
-.muted { color: #777; line-height: 1.6; }
-.back-link { color: #1769aa; text-decoration: none; font-size: 14px; }
+.muted { color: var(--muted); line-height: 1.6; }
+.back-link { color: var(--link); text-decoration: none; font-size: 14px; }
 .grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(270px, 1fr));
@@ -817,8 +825,8 @@ h1 { margin-top: 0; }
     margin-top: 20px;
 }
 .card {
-    background: white;
-    border: 1px solid #eee;
+    background: var(--surface);
+    border: 1px solid var(--line);
     border-radius: 14px;
     overflow: hidden;
     min-width: 0;
@@ -827,15 +835,15 @@ h1 { margin-top: 0; }
     width: 100%;
     height: auto;
     display: block;
-    background: #eee;
+    background: var(--line);
 }
 .no-cover {
     height: 110px;
     display: flex;
     align-items: center;
     justify-content: center;
-    color: #999;
-    background: #f0f0f0;
+    color: var(--quiet);
+    background: var(--chip);
 }
 .card-body { padding: 15px; }
 .author {
@@ -850,12 +858,12 @@ h1 { margin-top: 0; }
     height: 36px;
     border-radius: 50%;
     object-fit: cover;
-    background: #eee;
+    background: var(--line);
     flex-shrink: 0;
 }
 .author-info { min-width: 0; }
 .author-name { font-size: 14px; font-weight: 650; overflow-wrap: anywhere; }
-.username { font-size: 12px; color: #888; overflow-wrap: anywhere; }
+.username { font-size: 12px; color: var(--subtle); overflow-wrap: anywhere; }
 .post-text {
     font-size: 14px;
     line-height: 1.65;
@@ -870,9 +878,9 @@ h1 { margin-top: 0; }
 .meta {
     margin-top: 13px;
     padding-top: 11px;
-    border-top: 1px solid #eee;
+    border-top: 1px solid var(--line);
     font-size: 12px;
-    color: #777;
+    color: var(--muted);
     line-height: 1.8;
     overflow-wrap: anywhere;
 }
@@ -880,14 +888,14 @@ h1 { margin-top: 0; }
     display: inline-block;
     padding: 3px 9px;
     border-radius: 20px;
-    background: #eee;
-    color: #444;
+    background: var(--line);
+    color: var(--text);
     font-size: 12px;
 }
-.status.synced { background: #e8f5e9; color: #23743a; }
-.status.error { background: #fff1e8; color: #a34b16; }
-.status.pending { background: #fff7df; color: #876414; }
-.status.restored { background: #e8efff; color: #315b9b; }
+.status.synced { background: var(--green-bg); color: var(--green-text); }
+.status.error { background: var(--orange-bg); color: var(--orange-text); }
+.status.pending { background: var(--yellow-bg); color: var(--yellow-text); }
+.status.restored { background: var(--blue-bg); color: var(--blue-text); }
 .actions {
     display: flex;
     flex-wrap: wrap;
@@ -895,26 +903,26 @@ h1 { margin-top: 0; }
     gap: 10px;
     margin-top: 13px;
 }
-.actions a { color: #1769aa; text-decoration: none; font-size: 13px; }
+.actions a { color: var(--link); text-decoration: none; font-size: 13px; }
 button {
-    background: #111;
-    color: white;
+    background: var(--button);
+    color: var(--button-text);
     border: 0;
     padding: 9px 14px;
     border-radius: 22px;
     font-size: 13px;
     cursor: pointer;
 }
-button:hover { background: #444; }
+button:hover { background: var(--hover); }
 button:disabled { opacity: .45; cursor: not-allowed; }
 .notice {
     padding: 13px;
-    background: #f0f5ff;
+    background: var(--notice);
     border-radius: 10px;
     margin: 15px 0;
     line-height: 1.6;
 }
-.error-text { color: #a34b16; font-size: 12px; overflow-wrap: anywhere; }
+.error-text { color: var(--orange-text); font-size: 12px; overflow-wrap: anywhere; }
 @media (max-width: 600px) {
     body { margin: 10px auto; padding: 10px; }
     .panel { padding: 17px; }
@@ -972,8 +980,10 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 
 }
 </style>
+{% include 'bookmark_theme_head.html' %}
 </head>
 <body>
+{% include 'bookmark_theme_control.html' %}
 
 <div class="panel">
     <h1>回收站</h1>
@@ -1253,6 +1263,8 @@ def render_home(message="", query="", author="", category="", category_message="
         count=count_bookmarks(),
         bookmarks=visible_bookmarks,
         authors=authors,
+        author_by_post={item["tweet_id"]: group for group in authors for item in group["bookmarks"]},
+        content_type_names=CONTENT_TYPE_NAMES,
         selected_author=selected_author,
         categories=categories,
         category_names=category_names,

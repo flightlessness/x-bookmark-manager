@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 DB_PATH = Path(__file__).parent / "bookmarks.db"
+CONTENT_TYPE_NAMES = {"text": "文字", "photo": "图文", "video": "视频", "article": "文章"}
 
 
 def get_connection():
@@ -84,6 +85,8 @@ def init_db():
             "metadata_error": "TEXT DEFAULT ''",
             "metadata_failed_at": "TEXT",
             "category_id": "INTEGER REFERENCES bookmark_categories(id) ON DELETE SET NULL",
+            "content_type": "TEXT",
+            "category_manual": "INTEGER NOT NULL DEFAULT 0",
             "x_bookmark_rank": "INTEGER",
             "x_bookmark_account": "TEXT",
         }
@@ -96,6 +99,9 @@ def init_db():
 
         if "category_id" not in columns:
             migrate_category_names(conn)
+        if "content_type" not in columns:
+            for row in conn.execute("SELECT tweet_id FROM bookmarks").fetchall():
+                classify_bookmark(conn, row["tweet_id"])
 
         conn.execute("""
             CREATE TABLE IF NOT EXISTS x_bookmark_order_state (
@@ -119,6 +125,37 @@ def category_id_for_name(conn, name):
         ON CONFLICT(name_key) DO NOTHING
     """, (name, key))
     return conn.execute("SELECT id FROM bookmark_categories WHERE name_key = ?", (key,)).fetchone()[0]
+
+
+def classify_bookmark(conn, tweet_id):
+    item = conn.execute("""
+        SELECT content_type, category_id, category_manual, metadata_status,
+               article_url, article_title, article_cover_url, media_type, thumbnail_url,
+               EXISTS (
+                   SELECT 1 FROM deleted_bookmarks AS deleted
+                   WHERE deleted.tweet_id = bookmarks.tweet_id AND deleted.x_sync_status = 'pending'
+               ) AS pending_delete
+        FROM bookmarks WHERE tweet_id = ?
+    """, (tweet_id,)).fetchone()
+    if item is None or item["pending_delete"]:
+        return
+
+    if item["article_url"] or item["article_title"] or item["article_cover_url"]:
+        kind = "article"
+    elif item["media_type"] in {"video", "gif", "animated_gif"}:
+        kind = "video"
+    elif item["media_type"] == "photo" or item["thumbnail_url"]:
+        kind = "photo"
+    elif item["metadata_status"] == "success":
+        kind = "text"
+    else:
+        return
+
+    category_id = item["category_id"]
+    if category_id is None and not item["category_manual"] and not item["content_type"]:
+        category_id = category_id_for_name(conn, CONTENT_TYPE_NAMES[kind])
+    conn.execute("UPDATE bookmarks SET content_type = ?, category_id = ? WHERE tweet_id = ?",
+                 (kind, category_id, tweet_id))
 
 
 def migrate_category_names(conn):
@@ -201,16 +238,19 @@ def assign_bookmark_category(tweet_ids, category_id):
             "SELECT 1 FROM bookmark_categories WHERE id = ?", (category_id,),
         ).fetchone():
             return None
-        cursor = conn.execute("""
-            UPDATE bookmarks SET category_id = ?
-            WHERE tweet_id IN (SELECT value FROM json_each(?)) AND category_id IS NOT ?
+        available = conn.execute("""
+            SELECT tweet_id, category_id FROM bookmarks
+            WHERE tweet_id IN (SELECT value FROM json_each(?))
               AND NOT EXISTS (
                   SELECT 1 FROM deleted_bookmarks AS deleted
                   WHERE deleted.tweet_id = bookmarks.tweet_id AND deleted.x_sync_status = 'pending'
               )
-            RETURNING tweet_id
-        """, (category_id, json.dumps(list(tweet_ids)), category_id))
-        return [row["tweet_id"] for row in cursor]
+        """, (json.dumps(list(tweet_ids)),)).fetchall()
+        conn.execute("""
+            UPDATE bookmarks SET category_id = ?, category_manual = 1
+            WHERE tweet_id IN (SELECT value FROM json_each(?))
+        """, (category_id, json.dumps([row["tweet_id"] for row in available])))
+        return [row["tweet_id"] for row in available if row["category_id"] != category_id]
 
 
 def get_bookmark_category_counts():
@@ -263,6 +303,8 @@ def update_metadata(tweet_id, metadata):
             """,
             values
         )
+        if metadata.get("metadata_status") == "success":
+            classify_bookmark(conn, tweet_id)
 
 def get_bookmark_ids():
     with database_session() as conn:
@@ -516,6 +558,7 @@ def fail_delete(tweet_id, error):
                 x_sync_error = ?
             WHERE tweet_id = ?
         """, (str(error)[:500], tweet_id))
+        classify_bookmark(conn, tweet_id)
 
 
 def archive_removed_x_bookmark(tweet_id, account, *, allow_legacy=False):
@@ -614,6 +657,7 @@ def restore_deleted_bookmark(tweet_id):
             SET x_sync_status = 'restored'
             WHERE tweet_id = ?
         """, (tweet_id,))
+        classify_bookmark(conn, tweet_id)
 
         return True
 

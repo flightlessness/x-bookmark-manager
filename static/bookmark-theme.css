@@ -1,0 +1,43 @@
+:root {
+    color-scheme: light dark;
+    --surface: light-dark(#fff, #222933);
+    --button-text: #fff;
+    --page: light-dark(#f5f5f5, #15181d);
+    --text: light-dark(#222, #e8ecf2);
+    --muted: light-dark(#777, #a5afbe);
+    --subtle: light-dark(#888, #a5afbe);
+    --quiet: light-dark(#999, #a5afbe);
+    --secondary: light-dark(#666, #3e4a5b);
+    --disabled: light-dark(#555, #3e4a5b);
+    --chip-text: light-dark(#333, #e8ecf2);
+    --hover: light-dark(#444, #42516a);
+    --border: light-dark(#ddd, #475263);
+    --line: light-dark(#eee, #343d49);
+    --dialog-border: light-dark(#e5e5e5, #475263);
+    --chip: light-dark(#f0f0f0, #2c3542);
+    --track: light-dark(#ececec, #343d49);
+    --button: light-dark(#111, #35445c);
+    --link: light-dark(#1769aa, #91c7ff);
+    --notice: light-dark(#f0f5ff, #25344a);
+    --danger: light-dark(#a32626, #9b363c);
+    --amber: light-dark(#b45309, #ffc17b);
+    --soft-blue: light-dark(#f0f4f8, #2b3a50);
+    --blue-border: light-dark(#d9e2ec, #53647b);
+    --green-bg: light-dark(#e8f5e9, #243e31);
+    --green-text: light-dark(#23743a, #a4e3b3);
+    --orange-bg: light-dark(#fff1e8, #482e23);
+    --orange-text: light-dark(#a34b16, #ffb88d);
+    --yellow-bg: light-dark(#fff7df, #413726);
+    --yellow-text: light-dark(#876414, #f4d68d);
+    --blue-bg: light-dark(#e8efff, #273c5d);
+    --blue-text: light-dark(#315b9b, #aecfff);
+    --secondary-bg: light-dark(#e9eef4, #303d50);
+    --warning: light-dark(#fff3df, #453520);
+}
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
+html { background: var(--page); }
+a { color: var(--link); }
+.theme-control { display: flex; justify-content: flex-end; align-items: center; gap: 8px; margin: 0 0 10px; font-size: 13px; color: var(--muted); }
+.theme-control select { width: auto; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); font: inherit; }
+a:focus-visible, button:focus-visible, select:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }

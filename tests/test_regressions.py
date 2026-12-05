@@ -385,6 +385,40 @@ class AppTests(TestCase):
         self.assertIn("https://x.com/i/article/91", html)
         self.assertIn(cover_url, html)
 
+    def test_content_type_folders_preserve_manual_choices(self):
+        for tweet_id in ("91", "92", "93", "94", "95", "96", "97"):
+            database.save_bookmark({"tweet_id": tweet_id})
+        folder = database.create_bookmark_category("手动分类")
+        database.assign_bookmark_category(["95"], folder)
+        database.assign_bookmark_category(["96"], None)
+        for tweet_id, extra in {
+            "91": {}, "92": {"media_type": "photo"}, "93": {"media_type": "gif"},
+            "94": {"article_title": "Article", "media_type": "video"},
+            "95": {"media_type": "video"}, "96": {},
+        }.items():
+            database.update_metadata(tweet_id, {"metadata_status": "success", **extra})
+        database.update_metadata("97", {"metadata_status": "error"})
+        database.init_db()
+        names = {item["id"]: item["name"] for item in database.get_bookmark_categories()}
+        items = {item["tweet_id"]: item for item in database.get_all_bookmarks()}
+        self.assertEqual([names[items[str(i)]["category_id"]] for i in range(91, 96)],
+                         ["文字", "图文", "视频", "文章", "手动分类"])
+        self.assertEqual(items["95"]["content_type"], "video")
+        self.assertEqual(items["96"]["content_type"], "text")
+        self.assertIsNone(items["96"]["category_id"])
+        self.assertIsNone(items["97"]["content_type"])
+
+    def test_avatar_link_shows_all_local_posts_by_author(self):
+        for tweet_id, author_id, text in [
+            ("91", "9", "Match"), ("92", "9", "Other post by same author"), ("93", "10", "Another author"),
+        ]:
+            database.save_bookmark({"tweet_id": tweet_id, "author_id": author_id, "text": text})
+        filtered = self.client.get("/?q=Match").get_data(as_text=True)
+        self.assertIn('class="author-avatar-link" href="/?author=id:9#my-bookmarks"', filtered)
+        author_view = self.client.get("/?author=id:9").get_data(as_text=True)
+        self.assertIn("Other post by same author", author_view)
+        self.assertNotIn("Another author", author_view)
+
     def test_category_workflow_preserves_posts_and_combines_filters(self):
         for tweet_id, text in [("101", "Alpha subject"), ("102", "Beta subject"), ("103", "Alpha unfiled")]:
             database.save_bookmark({"tweet_id": tweet_id, "text": text, "author_id": "9", "author_name": "作者"})
