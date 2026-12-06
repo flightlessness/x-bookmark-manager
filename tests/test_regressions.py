@@ -3,6 +3,7 @@ import os
 import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from html import unescape
 from io import BytesIO, StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,6 +14,7 @@ from unittest.mock import MagicMock, Mock, patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import database
+from chrome_control import POST_DELETED, POST_SUSPENDED, POST_UNAVAILABLE
 from scripts.desktop import launcher
 from scripts.desktop.launcher import ShutdownGate, can_close_website
 from scripts.diagnostics.bookmark_sync_diagnostic import (
@@ -184,6 +186,9 @@ class AppTests(TestCase):
         token_path = patch.object(self.project, "TOKEN_FILE", self.temp / f"{self._testMethodName}.json")
         token_path.start()
         self.addCleanup(token_path.stop)
+        list_token_path = patch.object(self.project, "LIST_TOKEN_FILE", self.temp / f"{self._testMethodName}-lists.json")
+        list_token_path.start()
+        self.addCleanup(list_token_path.stop)
         database.init_db()
         self.client = self.project.app.test_client()
         self.client.get("/sync")
@@ -356,22 +361,79 @@ class AppTests(TestCase):
         project = self.project
         with database.database_session() as conn:
             conn.execute("""
-                INSERT INTO bookmarks (tweet_id, text, x_bookmark_rank, x_bookmark_account)
-                VALUES ('71', 'saved text', 1, 'fixture'), ('72', 'will archive', 2, 'fixture')
+                INSERT INTO bookmarks (tweet_id, text, thumbnail_url, x_bookmark_rank, x_bookmark_account)
+                VALUES
+                    ('71', 'saved text', '', 1, 'fixture'),
+                    ('72', 'will archive', '', 2, 'fixture'),
+                    ('73', 'saved deleted post', 'https://pbs.twimg.com/media/fixture.jpg', 3, 'fixture'),
+                    ('74', 'saved from suspended account', '', 4, 'fixture'),
+                    ('75', 'saved unavailable post', '', 5, 'fixture')
             """)
         report = {"status": "complete", "account": "fixture", "unique_tweet_ids": []}
 
         def verification(*_args, **_kwargs):
             yield "71", None
             yield "72", False
+            yield "73", POST_DELETED
+            yield "74", POST_SUSPENDED
+            yield "75", POST_UNAVAILABLE
 
         with patch.object(project, "sync_state", project.sync_defaults.copy()), patch.object(
             project, "verify_bookmark_states", side_effect=verification,
         ):
-            removed, _ = project.reconcile_removed_bookmarks(report, database.get_tracked_x_bookmarks(), None)
+            removed, message = project.reconcile_removed_bookmarks(report, database.get_tracked_x_bookmarks(), None)
         self.assertEqual(removed, 1)
-        self.assertEqual(database.get_bookmark_ids(), {"71"})
-        self.assertEqual(database.get_all_bookmarks()[0]["text"], "saved text")
+        self.assertEqual(database.get_bookmark_ids(), {"71", "73", "74", "75"})
+        self.assertIn("已保留本地收藏 3 条", message)
+        saved, deleted, suspended, unavailable = database.get_all_bookmarks()
+        self.assertEqual(saved["text"], "saved text")
+        self.assertIsNone(saved["x_post_unavailable_reason"])
+        self.assertEqual(deleted["x_post_unavailable_reason"], POST_DELETED)
+        self.assertEqual(suspended["x_post_unavailable_reason"], POST_SUSPENDED)
+        self.assertEqual(unavailable["x_post_unavailable_reason"], POST_UNAVAILABLE)
+        self.assertEqual(deleted["text"], "saved deleted post")
+        self.assertEqual(deleted["thumbnail_url"], "https://pbs.twimg.com/media/fixture.jpg")
+        html = self.client.get("/").get_data(as_text=True)
+        self.assertEqual(html.count("X 原帖不可用 · 已保留本地收藏"), 3)
+        self.assertEqual(html.count("X 显示原帖已删除"), 1)
+        self.assertEqual(html.count("作者账号已被封禁"), 1)
+        self.assertIn("saved deleted post", html)
+
+        captured_at = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+        database.import_remote_bookmarks([], x_order=["73"], observed_at=captured_at, account="fixture")
+        self.assertIn("X 显示原帖已删除", self.client.get("/").get_data(as_text=True))
+
+        def recovery(candidates, *_args, **_kwargs):
+            self.assertIn("73", candidates)
+            yield "73", True
+            yield "74", None
+            yield "75", None
+
+        with patch.object(project, "sync_state", project.sync_defaults.copy()), patch.object(
+            project, "verify_bookmark_states", side_effect=recovery,
+        ):
+            project.reconcile_removed_bookmarks(report | {"unique_tweet_ids": ["73"]}, database.get_tracked_x_bookmarks(), None)
+        self.assertNotIn("X 显示原帖已删除", self.client.get("/").get_data(as_text=True))
+        self.assertEqual(self.client.get("/").get_data(as_text=True).count("X 原帖不可用 · 已保留本地收藏"), 2)
+
+    def test_original_post_notice_migrates_and_survives_local_restore(self):
+        with database.database_session() as conn:
+            conn.execute("ALTER TABLE bookmarks DROP COLUMN x_post_unavailable_reason")
+            conn.execute("ALTER TABLE bookmarks ADD COLUMN x_deleted_confirmed_at TEXT")
+            conn.execute("INSERT INTO bookmarks (tweet_id, x_deleted_confirmed_at) VALUES ('76', '2026-12-05')")
+            conn.execute("INSERT INTO deleted_bookmarks (tweet_id, bookmark_data) VALUES ('77', ?)", (
+                json.dumps({"tweet_id": "77", "x_deleted_confirmed_at": "2026-12-05"}),
+            ))
+        database.init_db()
+        self.assertEqual(database.get_all_bookmarks()[0]["x_post_unavailable_reason"], POST_DELETED)
+        self.assertEqual(database.get_deleted_bookmarks()[0]["x_post_unavailable_reason"], POST_DELETED)
+        self.assertTrue(database.restore_deleted_bookmark("77"))
+        database.set_x_post_unavailable_reason("76", None)
+        database.init_db()
+        self.assertEqual(
+            {item["tweet_id"]: item["x_post_unavailable_reason"] for item in database.get_all_bookmarks()},
+            {"76": None, "77": POST_DELETED},
+        )
 
     def test_article_preview_and_cover_when_post_text_is_empty(self):
         project = self.project
@@ -458,6 +520,38 @@ class AppTests(TestCase):
         self.assertTrue(database.restore_deleted_bookmark("102"))
         self.assertEqual(database.get_bookmark_ids(), {"101", "102", "103"})
         self.assertTrue(all(item["category_id"] is None for item in database.get_all_bookmarks()))
+
+    def test_reverse_order_keeps_bookmark_filters_and_reverses_trash(self):
+        folder = database.create_bookmark_category("资料")
+        with database.database_session() as conn:
+            conn.executemany("""
+                INSERT INTO bookmarks (tweet_id, text, author_id, category_id, x_bookmark_rank)
+                VALUES (?, ?, '9', ?, ?)
+            """, [("101", "Alpha one", folder, 1), ("102", "Alpha two", folder, 2), ("103", "Alpha three", None, 3)])
+
+        filters = {"q": "Alpha", "category": str(folder), "author": "id:9"}
+        page = self.client.get("/", query_string=filters).get_data(as_text=True)
+        self.assertEqual(re.findall(r'data-bookmark-id="(\d+)"', page), ["101", "102"])
+        toggle = urlsplit(unescape(re.search(r'class="list-order" href="([^"]+)"', page)[1]))
+        self.assertEqual(parse_qs(toggle.query), {key: [value] for key, value in (filters | {"order": "reverse"}).items()})
+        reversed_page = self.client.get(toggle.path + "?" + toggle.query).get_data(as_text=True)
+        self.assertEqual(re.findall(r'data-bookmark-id="(\d+)"', reversed_page), ["102", "101"])
+        self.assertIn('category=uncategorized&amp;order=reverse', reversed_page)
+        self.assertIn("恢复默认顺序", reversed_page)
+
+        for tweet_id in ("101", "102"):
+            self.assertTrue(database.prepare_delete(tweet_id))
+            self.assertTrue(database.finalize_delete(tweet_id))
+        with database.database_session() as conn:
+            conn.execute("UPDATE deleted_bookmarks SET deleted_at = '2026-12-04T00:00:00+00:00' WHERE tweet_id = '101'")
+            conn.execute("UPDATE deleted_bookmarks SET deleted_at = '2026-12-05T00:00:00+00:00' WHERE tweet_id = '102'")
+        for order, expected in (("", ["102", "101"]), ("reverse", ["101", "102"])):
+            trash = self.client.get("/trash", query_string={"order": order}).get_data(as_text=True)
+            self.assertEqual(re.findall(r'name="tweet_id"\s+value="(\d+)"', trash), expected)
+        restored = self.client.post("/restore-bookmark", data={
+            "csrf_token": self.csrf, "tweet_id": "101", "order": "reverse",
+        })
+        self.assertEqual(parse_qs(urlsplit(restored.location).query)["order"], ["reverse"])
 
     def test_category_migration_and_validation(self):
         database.save_bookmark({"tweet_id": "111", "text": "Legacy active"})
@@ -548,9 +642,9 @@ class AppTests(TestCase):
                 token = session["following_preview"]
             return response.get_data(as_text=True), token
 
-        def confirm(token, complete=False):
+        def confirm(token):
             response = self.client.post("/following/import", data={
-                "csrf_token": self.csrf, "token": token, "complete": "1" if complete else "",
+                "csrf_token": self.csrf, "token": token,
             })
             self.assertEqual(response.status_code, 303)
 
@@ -558,16 +652,22 @@ class AppTests(TestCase):
             result = self.client.post("/following/edit", data={"csrf_token": self.csrf, **fields})
             self.assertEqual(result.status_code, 303)
 
-        database.save_bookmark({"tweet_id": "1001", "author_id": "42", "author_name": "有收藏的博主"})
+        database.save_bookmark({
+            "tweet_id": "1001", "author_id": "42", "author_name": "有收藏的博主", "text": "这是一条收藏预览",
+        })
+        database.update_metadata("1001", {"thumbnail_url": "https://pbs.twimg.com/media/example.jpg"})
         html, token = preview(archive("42", "43", "42"))
         self.assertIn("文件内重复 1 条", html)
         self.assertNotIn("有收藏的博主", html)
         self.assertEqual(self.client.get("/following").get_data(as_text=True).count("1 条本地收藏"), 0)
         confirm(token)
         for name in ("摄影", "常看"):
-            self.assertEqual(self.client.post("/following/groups", data={
+            group_page = self.client.post("/following/groups", data={
                 "csrf_token": self.csrf, "name": name, "action": "create",
-            }).status_code, 303)
+            }, follow_redirects=True)
+            self.assertEqual(group_page.status_code, 200)
+            self.assertEqual(group_page.request.path, "/")
+            self.assertIn("已新建分组", group_page.get_data(as_text=True))
         groups = self.project.following.accounts_and_groups()[1]
         for group_id in groups:
             edit(action="add", user_id=["42"], group_id=group_id)
@@ -577,13 +677,18 @@ class AppTests(TestCase):
         self.assertIn("有收藏的博主", html)
         self.assertIn('href="/?author=id:42#my-bookmarks"', html)
         self.assertIn("以前收藏过教程", html)
-        self.assertIn("关注记录", self.client.get("/").get_data(as_text=True))
+        self.assertIn("这是一条收藏预览", html)
+        self.assertIn('src="https://pbs.twimg.com/media/example.jpg"', html)
+        self.assertNotIn("管理分组", html)
+        home = self.client.get("/").get_data(as_text=True)
+        self.assertIn("关注记录", home)
+        self.assertIn("管理分组", home)
+        self.assertIn('href="/following/lists"', home)
 
-        _, token = preview(archive("43", "44"))
-        confirm(token)  # Merging a partial import leaves absent records alone.
+        html, token = preview((BytesIO(b"id,username\n43,one\n44,two\n"), "xporter.csv"))
+        self.assertIn("1 个账号将移出当前清单", html)
         self.assertIn("有收藏的博主", self.client.get("/following").get_data(as_text=True))
-        _, token = preview(archive("43", "44"))
-        confirm(token, complete=True)
+        confirm(token)
         accounts, _, latest = self.project.following.accounts_and_groups()
         self.assertEqual(latest["counts"]["missing"], 1)
         self.assertFalse(accounts["42"]["listed"])
@@ -594,11 +699,11 @@ class AppTests(TestCase):
         self.assertIn("有收藏的博主", self.client.get("/following?scope=all&change=missing").get_data(as_text=True))
         self.assertEqual(database.get_bookmark_ids(), {"1001"})
         _, token = preview(archive("42", "43", "44"))
-        confirm(token, complete=True)
+        confirm(token)
         self.assertIn("有收藏的博主", self.client.get("/following?scope=all&change=returned").get_data(as_text=True))
 
     def test_following_preview_validation_and_csv_rename(self):
-        def csv_import(username, complete=False):
+        def csv_import(username):
             result = self.client.post("/following/preview", data={
                 "csrf_token": self.csrf, "following_file": (
                     BytesIO(f"user_id,username,display_name,bio\n51,{username},Author,Cached bio\n".encode()),
@@ -609,10 +714,9 @@ class AppTests(TestCase):
             with self.client.session_transaction() as session:
                 token = session["following_preview"]
             return self.client.post("/following/import", data={
-                "csrf_token": self.csrf, "token": token, "complete": str(int(complete)),
+                "csrf_token": self.csrf, "token": token,
             })
 
-        self.assertEqual(csv_import("old", complete=True).status_code, 400)
         self.assertEqual(csv_import("old").status_code, 303)
         self.assertEqual(csv_import("new").status_code, 303)
         self.assertIn("@new", self.client.get("/following?change=renamed").get_data(as_text=True))
@@ -621,6 +725,145 @@ class AppTests(TestCase):
             "csrf_token": self.csrf, "following_file": (BytesIO(b"alert('bad')"), "following.js"),
         }).status_code, 400)
         self.assertEqual(self.client.post("/following/import", data={"token": "wrong"}).status_code, 400)
+
+    def test_following_scroll_serves_only_new_cards_and_retains_filters(self):
+        with database.database_session() as conn:
+            conn.executemany("INSERT INTO following_accounts (user_id, display_name) VALUES (?, ?)", [
+                (str(i), f"博主 {i:03}") for i in range(1, 84)
+            ])
+        home = self.client.get("/following?q=博主").get_data(as_text=True)
+        self.assertEqual(home.count("data-account-id="), 40)
+        self.assertIn("全选已加载", home)
+        self.assertNotIn("下一页", home)
+        chunk = self.client.get("/following?q=博主&page=2&fragment=1").get_data(as_text=True)
+        self.assertEqual(chunk.count("data-account-id="), 40)
+        self.assertIn('data-account-id="41"', chunk)
+        self.assertNotIn('data-account-id="1"', chunk)
+        self.assertNotIn("<html", chunk)
+        last = self.client.get("/following?q=博主&page=3&fragment=1").get_data(as_text=True)
+        self.assertEqual(last.count("data-account-id="), 3)
+        self.assertIn('data-next-url=""', last)
+
+        page = self.client.get("/following", query_string={"q": "博主", "order": "reverse"}).get_data(as_text=True)
+        self.assertEqual(re.findall(r'data-account-id="(\d+)"', page), [str(i) for i in range(83, 43, -1)])
+        next_url = unescape(re.search(r'data-next-url="([^"]+)"', page)[1])
+        self.assertEqual(parse_qs(urlsplit(next_url).query), {"q": ["博主"], "order": ["reverse"], "page": ["2"]})
+        chunk = self.client.get(next_url + "&fragment=1").get_data(as_text=True)
+        self.assertEqual(re.findall(r'data-account-id="(\d+)"', chunk), [str(i) for i in range(43, 3, -1)])
+
+    def test_x_list_binding_previews_and_only_removes_manager_added_members(self):
+        project = self.project
+        sync = project.x_list_sync
+        with database.database_session() as conn:
+            conn.executemany("INSERT INTO following_accounts (user_id) VALUES (?)", [("41",), ("42",), ("43",)])
+        project.following.create_group("摄影")
+        group = next(iter(project.following.accounts_and_groups()[1]))
+        self.client.post("/following/edit", data={
+            "csrf_token": self.csrf, "action": "add", "user_id": "41", "group_id": group,
+        })
+        remote = {"42"}
+        writes = []
+
+        def request(method, url, *, headers, timeout, allow_redirects, params=None, json=None):
+            path = urlsplit(url).path
+            if path == "/2/users/me":
+                payload = {"data": {"id": "90"}}
+            elif path == "/2/lists/500":
+                payload = {"data": {"id": "500", "owner_id": "90", "name": "Photography", "private": True}}
+            elif method == "GET":
+                payload = {"data": [{"id": user_id} for user_id in sorted(remote)], "meta": {"result_count": len(remote)}}
+            elif method == "POST":
+                remote.add(json["user_id"])
+                writes.append((method, json["user_id"]))
+                payload = {"data": {"is_member": True}}
+            else:
+                user_id = path.rsplit("/", 1)[-1]
+                remote.discard(user_id)
+                writes.append((method, user_id))
+                payload = {"data": {"is_member": False}}
+            return SimpleNamespace(status_code=200, json=lambda: payload)
+
+        def list_action(action, **data):
+            return self.client.post("/following/lists/action", data={
+                "csrf_token": self.csrf, "action": action, "group_id": group, **data,
+            })
+
+        def edit(action, ids):
+            return self.client.post("/following/edit", data={
+                "csrf_token": self.csrf, "action": action, "user_id": ids, "group_id": group,
+            })
+
+        client = sync.XListsClient("fake")
+        with (
+            patch.object(project, "x_lists_client", return_value=client),
+            patch.object(project, "start_x_list_worker", side_effect=project.run_x_list_worker),
+            patch.object(sync.requests, "request", side_effect=request),
+        ):
+            preview = self.client.post("/following/lists/preview", data={
+                "csrf_token": self.csrf, "group_id": group, "list": "https://x.com/i/lists/500?s=20",
+            })
+            self.assertEqual(preview.status_code, 200)
+            html = preview.get_data(as_text=True)
+            self.assertIn("待加入 1 人", html)
+            token = re.search(r'name="token" value="([^"]+)"', html)[1]
+            self.assertEqual(list_action("bind", token=token, sync_removals="1").status_code, 303)
+            self.assertEqual(writes, [])
+            self.assertEqual(list_action("sync", list_id="500", user_id="41").status_code, 303)
+            self.assertEqual(writes, [("POST", "41")])
+            self.assertEqual(edit("add", "42").status_code, 303)
+            self.assertEqual(edit("remove", "42").status_code, 303)
+            self.assertEqual(writes, [("POST", "41")])
+            self.assertEqual(edit("remove", "41").status_code, 303)
+            self.assertEqual(writes, [("POST", "41"), ("DELETE", "41")])
+            self.assertEqual(remote, {"42"})
+            self.assertEqual(edit("add", ["41", "43"]).status_code, 303)
+            self.assertEqual(remote, {"42"})
+            self.assertIn("已核对", self.client.get("/following/lists").get_data(as_text=True))
+
+    def test_list_oauth_is_separate_and_refreshes(self):
+        project = self.project
+        sync = project.x_list_sync
+        with patch.multiple(project, CLIENT_ID="fixture", REDIRECT_URI="http://localhost/callback"):
+            redirect_to_x = self.client.get("/connect?purpose=lists").location
+            params = parse_qs(urlsplit(redirect_to_x).query)
+            self.assertIn("list.write", params["scope"][0])
+            self.assertNotIn("follows.write", params["scope"][0])
+            with patch.object(project.requests, "post", return_value=SimpleNamespace(
+                ok=True, is_redirect=False, json=lambda: {
+                    "access_token": "short", "refresh_token": "refresh", "expires_in": 1,
+                },
+            )):
+                response = self.client.get("/callback", query_string={"code": "fixture", "state": params["state"][0]})
+            self.assertIn("/following/lists", response.location)
+            self.assertFalse(project.TOKEN_FILE.exists())
+            with patch.object(sync.requests, "post", return_value=SimpleNamespace(
+                ok=True, status_code=200, json=lambda: {"access_token": "fresh", "expires_in": 3600},
+            )) as post:
+                self.assertEqual(sync.access_token(project.LIST_TOKEN_FILE, project.CLIENT_ID, project.TOKEN_URL), "fresh")
+            self.assertEqual(post.call_args.kwargs["data"]["grant_type"], "refresh_token")
+            self.assertEqual(sync.read_tokens(project.LIST_TOKEN_FILE)["refresh_token"], "refresh")
+
+    def test_list_oauth_starts_from_the_callback_host(self):
+        project = self.project
+        callback_origin = "http://localhost:8765"
+        with patch.multiple(project, CLIENT_ID="fixture", REDIRECT_URI=f"{callback_origin}/callback"):
+            start = self.client.get("/connect?purpose=lists", base_url="http://127.0.0.1:8765")
+            self.assertEqual(start.location, f"{callback_origin}/connect?purpose=lists")
+            authorize = self.client.get(start.location)
+            state = parse_qs(urlsplit(authorize.location).query)["state"][0]
+            with patch.object(project.requests, "post", return_value=SimpleNamespace(
+                ok=True, is_redirect=False, json=lambda: {"access_token": "fixture", "expires_in": 3600},
+            )) as post:
+                callback = {"code": "fixture", "state": state}
+                wrong_host = self.client.get("/callback", base_url="http://127.0.0.1:8765", query_string=callback)
+                self.assertIn("找不到发起授权的浏览器会话", wrong_host.get_data(as_text=True))
+                stale = self.client.get(f"{callback_origin}/callback", query_string=callback | {"state": "stale"})
+                self.assertIn("和最近发起的授权不匹配", stale.get_data(as_text=True))
+                post.assert_not_called()
+                verified = self.client.get(f"{callback_origin}/callback", query_string=callback)
+                self.assertEqual(verified.status_code, 302, verified.get_data(as_text=True))
+                self.assertIn("/following/lists", verified.location)
+                post.assert_called_once()
 
     def test_bulk_category_move_returns_only_changed_bookmarks(self):
         for tweet_id in ("121", "122", "123"):

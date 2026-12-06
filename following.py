@@ -97,10 +97,9 @@ def read_following_files(files):
 
     if not accounts and not archive_parts:
         raise ImportError("文件中没有关注账号。")
-    archive = bool(archive_parts)
-    contiguous = archive and min(archive_parts) == 0 and len(archive_parts) == max(archive_parts) + 1
-    return {"accounts": list(accounts.values()), "can_compare": contiguous,
-            "duplicates": duplicate_count}
+    if archive_parts and (min(archive_parts) != 0 or len(archive_parts) != max(archive_parts) + 1):
+        raise ImportError("关注归档缺少分卷，请选择同一归档的全部关注文件。")
+    return {"accounts": list(accounts.values()), "replace": True, "duplicates": duplicate_count}
 
 
 def latest_import(conn):
@@ -120,7 +119,7 @@ def compare_import(conn, accounts):
             continue
         if not current["listed"]:
             changes["returned"].append(user_id)
-        if (current["username"] and item["username"]
+        elif (current["username"] and item["username"]
                 and current["username"].casefold() != item["username"].casefold()):
             changes["renamed"].append(user_id)
     changes["missing"] = [user_id for user_id, row in existing.items() if row["listed"] and user_id not in incoming]
@@ -141,7 +140,7 @@ def stage_import(payload, previous_token):
     return token, {key: len(ids) for key, ids in changes.items()}
 
 
-def confirm_import(token, complete):
+def confirm_import(token):
     with database_session() as conn:
         conn.execute("BEGIN IMMEDIATE")
         pending = conn.execute("""
@@ -153,20 +152,15 @@ def confirm_import(token, complete):
         if pending["base_import"] != (last["id"] if last else 0):
             raise ImportError("关注清单已经更新，请重新预览。")
         payload = json.loads(pending["payload"])
-        if complete and not payload["can_compare"]:
-            raise ImportError("当前文件不能作为完整归档核对。")
+        if not payload.get("replace"):
+            raise ImportError("这是旧版预览，请重新选择文件以确认覆盖范围。")
         accounts = payload["accounts"]
-        if not accounts and not complete:
-            raise ImportError("空归档须确认是最新的完整清单，才能记录关注变化。")
 
         changes = compare_import(conn, accounts)
-        if not complete:
-            changes["missing"] = []
-            changes["returned"] = []
         counts = {key: len(ids) for key, ids in changes.items()}
         counts["total"] = len(accounts)
-        cursor = conn.execute("INSERT INTO following_imports (imported_at, complete, counts) VALUES (?, ?, ?)",
-                              (datetime.now(timezone.utc).isoformat(), int(complete), json.dumps(counts)))
+        cursor = conn.execute("INSERT INTO following_imports (imported_at, complete, counts) VALUES (?, 1, ?)",
+                              (datetime.now(timezone.utc).isoformat(), json.dumps(counts)))
         import_id = cursor.lastrowid
         conn.executemany("""
             INSERT INTO following_accounts (user_id, username, display_name, bio)
@@ -206,6 +200,11 @@ def following_ids():
         return {row["user_id"] for row in conn.execute("SELECT user_id FROM following_accounts")}
 
 
+def get_groups():
+    with database_session() as conn:
+        return conn.execute("SELECT id, name FROM following_groups ORDER BY name_key").fetchall()
+
+
 def create_group(name):
     with database_session() as conn:
         conn.execute("INSERT INTO following_groups (name, name_key) VALUES (?, ?)", (name, name.casefold()))
@@ -214,14 +213,20 @@ def create_group(name):
 def update_group(group_id, name):
     with database_session() as conn:
         if name is None:
-            result = conn.execute("DELETE FROM following_groups WHERE id = ?", (group_id,))
+            result = conn.execute("""
+                DELETE FROM following_groups WHERE id = ? AND NOT EXISTS (
+                    SELECT 1 FROM following_list_jobs
+                    WHERE group_id = following_groups.id AND status = 'running'
+                )
+            """, (group_id,))
         else:
             result = conn.execute("UPDATE following_groups SET name = ?, name_key = ? WHERE id = ?",
                                   (name, name.casefold(), group_id))
         return bool(result.rowcount)
 
 
-def edit_accounts(ids, action, *, group_id=None, review=None, note=None):
+def edit_accounts(ids, action, *, group_id=None, review=None, note=None, sync_change=None):
+    queued = False
     with database_session() as conn:
         conn.execute("BEGIN IMMEDIATE")
         if action == "notes":
@@ -232,14 +237,18 @@ def edit_accounts(ids, action, *, group_id=None, review=None, note=None):
                          (review, json.dumps(ids)))
         else:
             if not conn.execute("SELECT 1 FROM following_groups WHERE id = ?", (group_id,)).fetchone():
-                return False
+                return False, False
             if action == "add":
-                conn.execute("""
+                changed = conn.execute("""
                     INSERT OR IGNORE INTO following_group_members (user_id, group_id)
                     SELECT user_id, ? FROM following_accounts WHERE user_id IN (SELECT value FROM json_each(?))
-                """, (group_id, json.dumps(ids)))
+                    RETURNING user_id
+                """, (group_id, json.dumps(ids))).fetchall()
             else:
-                conn.execute("""
+                changed = conn.execute("""
                     DELETE FROM following_group_members WHERE group_id = ? AND user_id IN (SELECT value FROM json_each(?))
-                """, (group_id, json.dumps(ids)))
-    return True
+                    RETURNING user_id
+                """, (group_id, json.dumps(ids))).fetchall()
+            if sync_change and len(ids) == 1 and changed:
+                queued = sync_change(conn, group_id, changed[0]["user_id"], action)
+    return True, queued

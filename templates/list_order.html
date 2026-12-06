@@ -1,0 +1,11 @@
+{% macro order_link(url, reversed) -%}
+    <a class="list-order" href="{{ url }}">{{ "恢复默认顺序" if reversed else "倒序" }}</a>
+{%- endmacro %}
+
+{% macro order_field(order) -%}
+    {% if order %}<input type="hidden" name="order" value="{{ order }}">{% endif %}
+{%- endmacro %}
+
+{% macro order_button(id) -%}
+    <button class="list-order" type="button" data-reverse-list aria-controls="{{ id }}" hidden>倒序</button>
+{%- endmacro %}

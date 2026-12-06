@@ -68,6 +68,28 @@ def init_db():
             )
         """)
         conn.execute("""
+            CREATE TABLE IF NOT EXISTS following_list_bindings (
+                group_id INTEGER PRIMARY KEY REFERENCES following_groups(id) ON DELETE CASCADE,
+                list_id TEXT NOT NULL UNIQUE,
+                owner_id TEXT NOT NULL,
+                list_name TEXT NOT NULL,
+                sync_removals INTEGER NOT NULL DEFAULT 0 CHECK(sync_removals IN (0, 1))
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS following_list_jobs (
+                group_id INTEGER NOT NULL REFERENCES following_list_bindings(group_id) ON DELETE CASCADE,
+                user_id TEXT NOT NULL REFERENCES following_accounts(user_id) ON DELETE CASCADE,
+                action TEXT NOT NULL CHECK(action IN ('add', 'remove')),
+                status TEXT NOT NULL CHECK(status IN ('pending', 'running', 'done', 'error')),
+                managed INTEGER NOT NULL DEFAULT 0 CHECK(managed IN (0, 1)),
+                revision INTEGER NOT NULL DEFAULT 1,
+                error TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY(group_id, user_id)
+            )
+        """)
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS following_imports (
                 id INTEGER PRIMARY KEY,
                 imported_at TEXT NOT NULL,
@@ -133,6 +155,7 @@ def init_db():
             "category_manual": "INTEGER NOT NULL DEFAULT 0",
             "x_bookmark_rank": "INTEGER",
             "x_bookmark_account": "TEXT",
+            "x_post_unavailable_reason": "TEXT",
         }
 
         for name, definition in migrations.items():
@@ -140,6 +163,11 @@ def init_db():
                 conn.execute(
                     f"ALTER TABLE bookmarks ADD COLUMN {name} {definition}"
                 )
+        if "x_post_unavailable_reason" not in columns and "x_deleted_confirmed_at" in columns:
+            conn.execute("""
+                UPDATE bookmarks SET x_post_unavailable_reason = 'deleted'
+                WHERE x_deleted_confirmed_at IS NOT NULL
+            """)
 
         if "category_id" not in columns:
             migrate_category_names(conn)
@@ -382,11 +410,20 @@ def get_tracked_x_bookmarks():
         return {
             row["tweet_id"]: dict(row)
             for row in conn.execute("""
-                SELECT tweet_id, x_bookmark_account, author_username FROM bookmarks
+                SELECT tweet_id, x_bookmark_account, author_username, x_post_unavailable_reason FROM bookmarks
                 WHERE x_bookmark_rank IS NOT NULL
                 ORDER BY x_bookmark_rank, tweet_id
             """)
         }
+
+
+def set_x_post_unavailable_reason(tweet_id, reason):
+    with database_session() as conn:
+        cursor = conn.execute("""
+            UPDATE bookmarks SET x_post_unavailable_reason = ?
+            WHERE tweet_id = ?
+        """, (reason, tweet_id))
+        return bool(cursor.rowcount)
 
 
 def update_x_bookmark_order(conn, tweet_ids, observed_at):
@@ -642,13 +679,20 @@ def get_deleted_bookmarks():
         results = []
 
         for row in rows:
-            item = json.loads(row["bookmark_data"])
+            item = read_bookmark_snapshot(row["bookmark_data"])
             item["deleted_at"] = row["deleted_at"]
             item["x_sync_status"] = row["x_sync_status"]
             item["x_sync_error"] = row["x_sync_error"]
             results.append(item)
 
         return results
+
+
+def read_bookmark_snapshot(data):
+    item = json.loads(data)
+    if "x_post_unavailable_reason" not in item and item.get("x_deleted_confirmed_at"):
+        item["x_post_unavailable_reason"] = "deleted"
+    return item
 
 
 def restore_deleted_bookmark(tweet_id):
@@ -667,7 +711,7 @@ def restore_deleted_bookmark(tweet_id):
         if row is None:
             return False
 
-        item = json.loads(row["bookmark_data"])
+        item = read_bookmark_snapshot(row["bookmark_data"])
 
         columns = {
             column["name"]

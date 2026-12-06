@@ -1,3 +1,5 @@
+{% from 'list_order.html' import order_button, order_field -%}
+
 {% macro category_options(categories, current=0) -%}
     <option value="uncategorized"{% if current is none %} selected{% endif %}>未分类</option>
     {% for folder in categories %}
@@ -6,6 +8,7 @@
 {%- endmacro %}
 
 {% macro category_view_fields() -%}
+    {{ order_field(order) }}
     <input type="hidden" name="q" value="{{ query }}">
     {% if selected_author %}<input type="hidden" name="author" value="{{ selected_author.key }}">{% endif %}
     {% if selected_category %}<input type="hidden" name="category" value="{{ selected_category }}">{% endif %}
@@ -14,12 +17,12 @@
 {% macro category_navigation() -%}
 {% set author = selected_author.key if selected_author else none %}
 <nav class="category-tabs" aria-label="收藏分类">
-    <a href="{{ url_for('index', q=query or none, author=author, _anchor='my-bookmarks') }}"{% if not selected_category %} aria-current="page"{% endif %}>全部</a>
-    <a href="{{ url_for('index', q=query or none, author=author, category='uncategorized', _anchor='my-bookmarks') }}"{% if selected_category == 'uncategorized' %} aria-current="page"{% endif %}>
+    <a href="{{ url_for('index', q=query or none, author=author, order=order, _anchor='my-bookmarks') }}"{% if not selected_category %} aria-current="page"{% endif %}>全部</a>
+    <a href="{{ url_for('index', q=query or none, author=author, category='uncategorized', order=order, _anchor='my-bookmarks') }}"{% if selected_category == 'uncategorized' %} aria-current="page"{% endif %}>
         未分类 <span data-category-count="uncategorized">{{ category_counts[none] }}</span>
     </a>
     {% for folder in categories %}
-    <a href="{{ url_for('index', q=query or none, author=author, category=folder.id, _anchor='my-bookmarks') }}"{% if selected_category == folder.id|string %} aria-current="page"{% endif %}>
+    <a href="{{ url_for('index', q=query or none, author=author, category=folder.id, order=order, _anchor='my-bookmarks') }}"{% if selected_category == folder.id|string %} aria-current="page"{% endif %}>
         {{ folder.name }} <span data-category-count="{{ folder.id }}">{{ category_counts[folder.id] }}</span>
     </a>
     {% endfor %}
@@ -32,6 +35,8 @@
         <input type="text" name="name" aria-label="新分类名称" placeholder="新分类名称" maxlength="80" required>
         <button type="submit" name="action" value="create">新建分类</button>
     </form>
+    {{ order_button('managed-categories') }}
+    <div id="managed-categories">
     {% for folder in categories %}
     <form class="category-form" action="{{ url_for('manage_bookmark_categories') }}" method="post">
         {{ category_view_fields() }}
@@ -43,5 +48,6 @@
                 data-confirm="删除此分类？其中的收藏会移到「未分类」。">删除分类</button>
     </form>
     {% endfor %}
+    </div>
 </details>
 {%- endmacro %}

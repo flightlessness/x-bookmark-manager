@@ -1,8 +1,5 @@
-{% macro keep_filters() -%}
-    {% for key, value in filters.items() %}
-    <input type="hidden" name="{{ key }}" value="{{ value }}">
-    {% endfor %}
-{%- endmacro %}
+{% from 'following_form_fields.html' import keep_filters with context -%}
+{% from 'list_order.html' import order_field, order_link -%}
 <!doctype html>
 <html lang="zh-CN">
 <head>
@@ -17,7 +14,7 @@
 {% include 'bookmark_theme_control.html' %}
 <main>
     <header class="page-header">
-        <a href="{{ url_for('index', _anchor='my-bookmarks') }}">← 我的收藏</a>
+        <a href="{{ url_for('index') }}">← 首页</a>
         <h1>我的关注</h1>
         <p class="muted">已记录 {{ listed }} 个关注账号</p>
     </header>
@@ -28,6 +25,7 @@
             <summary>导入关注清单</summary>
             <p>解压 <a href="https://help.x.com/en/managing-your-account/how-to-download-your-x-archive" target="_blank" rel="noopener noreferrer">X 数据归档</a>后，选择 <code>data/following.js</code> 和同一归档中的关注分卷。也支持包含 <code>account_id</code> 或 <code>user_id</code> 的 CSV，可附带 <code>username</code>、<code>display_name</code> 和 <code>bio</code>。</p>
             <form class="controls" action="{{ url_for('following_preview') }}" method="post" enctype="multipart/form-data">
+                {{ order_field(filters.get('order')) }}
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <input type="file" name="following_file" aria-label="关注归档或 CSV" accept=".js,.csv,application/javascript,text/csv" multiple required>
                 <button type="submit">预览导入</button>
@@ -38,24 +36,23 @@
                 <h2>导入预览</h2>
                 <p>读到 {{ preview.total }} 个账号，新增 {{ preview.counts.added }} 个，已有 {{ preview.total - preview.counts.added }} 个，文件内重复 {{ preview.duplicates }} 条。{% if preview.counts.renamed %}发现 {{ preview.counts.renamed }} 个账号改名。{% endif %}</p>
                 <form action="{{ url_for('following_import') }}" method="post" class="import-confirm">
+                    {{ order_field(filters.get('order')) }}
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                     <input type="hidden" name="token" value="{{ preview.token }}">
-                    {% if preview.can_compare %}
-                    <label><input type="checkbox" name="complete" value="1"> 这是同一账号最新且完整的关注归档</label>
-                    <p class="muted">勾选后会标记 {{ preview.counts.missing }} 个本轮未出现的账号、{{ preview.counts.returned }} 个重新出现的账号，并保留原有备注和分组。</p>
-                    {% endif %}
-                    <button type="submit">确认导入</button>
-                    <a href="{{ url_for('following_home') }}">取消</a>
+                    <p>这个文件将覆盖「当前关注」。{{ preview.counts.missing }} 个账号将移出当前清单，{{ preview.counts.returned }} 个账号会回到清单，原有备注和分组会保留。</p>
+                    <p class="muted">请确认这是同一 X 账号最新且完整的 Following 名单。</p>
+                    <button type="submit">确认覆盖当前关注</button>
+                    <a href="{{ url_for('following_home', order=filters.get('order')) }}">取消</a>
                 </form>
             </div>
             {% endif %}
         </details>
         {% if latest %}
-        <p class="muted">最近导入 <time datetime="{{ latest.imported_at }}">{{ latest.imported_at | local_datetime }}</time> · {{ "完整核对" if latest.complete else "合并导入" }}</p>
+        <p class="muted">最近导入 <time datetime="{{ latest.imported_at }}">{{ latest.imported_at | local_datetime }}</time> · {{ "覆盖当前关注" if latest.complete else "合并导入" }}</p>
         <div class="controls changes">
             {% for kind, label in changes.items() %}
             {% if latest.counts[kind] %}
-            <a href="{{ url_for('following_home', scope='all', change=kind, _anchor='accounts') }}">{{ label }} {{ latest.counts[kind] }}</a>
+            <a href="{{ url_for('following_home', scope='all', change=kind, order=filters.get('order'), _anchor='accounts') }}">{{ label }} {{ latest.counts[kind] }}</a>
             {% endif %}
             {% endfor %}
         </div>
@@ -66,17 +63,19 @@
         <header class="section-header">
             <h2 id="accounts-title">{{ "关注记录" if filters.get("account") else "关注列表" }}</h2>
             <span class="muted">{{ matches }} 个结果</span>
+            {{ order_link(order_url, filters.get('order')) }}
         </header>
         {% if filters.get("account") or filters.get("change") %}
         <p>
             {% if filters.get("change") %}最近导入 · {{ changes.get(filters.change, "") }}{% endif %}
-            <a href="{{ url_for('following_home', _anchor='accounts') }}">查看全部关注</a>
+            <a href="{{ url_for('following_home', order=filters.get('order'), _anchor='accounts') }}">查看全部关注</a>
         </p>
         {% endif %}
         {% if filters.get("review") == "unfollow" %}
         <p class="muted">「待取关」是本地标记。打开 X 主页可手动取消关注。</p>
         {% endif %}
         <form class="controls filters" method="get" action="{{ url_for('following_home', _anchor='accounts') }}">
+            {{ order_field(filters.get('order')) }}
             <input type="search" name="q" value="{{ filters.get('q', '') }}" aria-label="搜索关注" placeholder="搜索名字、用户名、简介或备注">
             <select name="scope" aria-label="关注范围">
                 <option value="current">当前关注</option>
@@ -97,30 +96,11 @@
             <button type="submit">筛选</button>
         </form>
 
-        <details class="group-manager">
-            <summary>管理分组</summary>
-            <form class="controls" action="{{ url_for('following_group_action') }}" method="post">
-                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                <input type="text" name="name" aria-label="新分组名称" placeholder="新分组名称" maxlength="80" required>
-                <button type="submit" name="action" value="create">新建分组</button>
-            </form>
-            {% for group_id, name in groups.items() %}
-            <form class="controls" action="{{ url_for('following_group_action') }}" method="post">
-                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                <input type="hidden" name="group_id" value="{{ group_id }}">
-                <input type="text" name="name" aria-label="分组 {{ name }} 的名称" value="{{ name }}" maxlength="80" required>
-                <button type="submit" name="action" value="rename" class="secondary">改名</button>
-                <button type="submit" name="action" value="delete" class="secondary" formnovalidate
-                        data-confirm="删除「{{ name }}」分组？账号仍会保留。" disabled>删除分组</button>
-            </form>
-            {% endfor %}
-        </details>
-
         {% if accounts %}
         <form id="following-batch" class="controls batch" action="{{ url_for('following_edit') }}" method="post">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             {{ keep_filters() }}
-            <label><input type="checkbox" id="following-select-all"> 全选本页</label>
+            <label><input type="checkbox" id="following-select-all"> 全选已加载</label>
             {% if groups %}
             <select name="group_id" aria-label="目标分组">
                 {% for group_id, name in groups.items() %}<option value="{{ group_id }}">{{ name }}</option>{% endfor %}
@@ -133,66 +113,18 @@
             </select>
             <button type="submit" name="action" value="review" class="secondary">标记所选</button>
         </form>
+        <p class="muted">已绑定 X List 的分组，单选调整时会同步到 X。多选整理只保存到本地。</p>
 
-        <div class="accounts">
-        {% for item in accounts %}
-            <article class="account">
-                <label class="choose"><input type="checkbox" form="following-batch" name="user_id" value="{{ item.user_id }}" aria-label="选择 {{ item.label }}"></label>
-                <div class="account-body">
-                    <div class="identity">
-                        {% if item.avatar %}
-                        <img src="{{ item.avatar }}" width="40" height="40" loading="lazy" alt="">
-                        {% endif %}
-                        <div>
-                            <h3>{{ item.label }}</h3>
-                            {% if item.username %}<div class="muted">@{{ item.username }}</div>{% endif %}
-                        </div>
-                    </div>
-                    {% if item.bio %}<p>{{ item.bio }}</p>{% endif %}
-                    <div class="tags">
-                        {% if not item.listed %}<span>近期清单未出现</span>{% endif %}
-                        {% if item.review != 'unreviewed' %}<span>{{ reviews[item.review] }}</span>{% endif %}
-                        {% for group_id in item.groups %}<span>{{ groups[group_id] }}</span>{% endfor %}
-                    </div>
-                    {% if item.note %}<p class="note">{{ item.note }}</p>{% endif %}
-                    <div class="controls account-links">
-                        {% if item.bookmark_count %}
-                        <a href="{{ url_for('index', author='id:' ~ item.user_id, _anchor='my-bookmarks') }}">{{ item.bookmark_count }} 条本地收藏</a>
-                        {% else %}<span class="muted">0 条本地收藏</span>{% endif %}
-                        <a href="https://x.com/intent/user?user_id={{ item.user_id }}" target="_blank" rel="noopener noreferrer">打开 X 主页 ↗</a>
-                    </div>
-                    <details>
-                        <summary>备注和状态</summary>
-                        <form class="edit" method="post" action="{{ url_for('following_edit') }}">
-                            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                            <input type="hidden" name="user_id" value="{{ item.user_id }}">
-                            {{ keep_filters() }}
-                            <textarea name="note" rows="2" maxlength="2000" aria-label="{{ item.label }} 的备注" placeholder="为什么关注这个博主？">{{ item.note }}</textarea>
-                            <div class="controls">
-                                <select name="account_review" aria-label="{{ item.label }} 的整理状态">
-                                    {% for value, label in reviews.items() %}
-                                    <option value="{{ value }}"{% if item.review == value %} selected{% endif %}>{{ label }}</option>
-                                    {% endfor %}
-                                </select>
-                                <button type="submit" name="action" value="notes">保存</button>
-                            </div>
-                        </form>
-                    </details>
-                </div>
-            </article>
-        {% endfor %}
+        {% include 'following_cards.html' %}
+        <div id="following-more" class="following-more">
+            <span id="following-load-status" class="muted" role="status"></span>
+            <button type="button" class="secondary" id="following-load-retry" hidden>继续加载</button>
+            {% if next_url %}<noscript><a href="{{ next_url }}#accounts">继续浏览</a></noscript>{% endif %}
         </div>
         {% else %}
         <p class="muted">{{ "没有符合筛选条件的账号。" if latest else "导入关注清单后，账号会显示在这里。" }}</p>
         {% endif %}
 
-        {% if pages > 1 %}
-        <nav class="controls pager" aria-label="关注列表分页">
-            {% if page > 1 %}<a href="{{ url_for('following_home', _anchor='accounts', **dict(filters, page=page-1)) }}">上一页</a>{% endif %}
-            <span>第 {{ page }} / {{ pages }} 页</span>
-            {% if page < pages %}<a href="{{ url_for('following_home', _anchor='accounts', **dict(filters, page=page+1)) }}">下一页</a>{% endif %}
-        </nav>
-        {% endif %}
     </section>
 </main>
 {% include 'bookmark_dialog.html' %}

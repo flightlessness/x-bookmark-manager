@@ -1,0 +1,68 @@
+{% from 'following_form_fields.html' import keep_filters with context -%}
+{% from 'x_post_links.html' import x_post_attrs with context -%}
+        <div class="accounts" data-following-cards data-next-url="{{ next_url }}">
+        {% for item in accounts %}
+            <article class="account" data-account-id="{{ item.user_id }}">
+                <label class="choose"><input type="checkbox" form="following-batch" name="user_id" value="{{ item.user_id }}" aria-label="选择 {{ item.label }}"></label>
+                <div class="account-body">
+                    <div class="identity">
+                        {% if item.avatar %}
+                        <img src="{{ item.avatar }}" width="40" height="40" loading="lazy" alt="">
+                        {% endif %}
+                        <div>
+                            <h3>{{ item.label }}</h3>
+                            {% if item.username %}<div class="muted">@{{ item.username }}</div>{% endif %}
+                        </div>
+                    </div>
+                    {% if item.bio %}<p>{{ item.bio }}</p>{% endif %}
+                    <div class="tags">
+                        {% if not item.listed %}<span>近期清单未出现</span>{% endif %}
+                        {% if item.review != 'unreviewed' %}<span>{{ reviews[item.review] }}</span>{% endif %}
+                        {% for group_id in item.groups %}<span>{{ groups[group_id] }}</span>{% endfor %}
+                    </div>
+                    {% if item.note %}<p class="note">{{ item.note }}</p>{% endif %}
+                    <div class="controls account-links">
+                        {% if item.bookmark_count %}
+                        <a href="{{ url_for('index', author='id:' ~ item.user_id, _anchor='my-bookmarks') }}">{{ item.bookmark_count }} 条本地收藏</a>
+                        {% else %}<span class="muted">0 条本地收藏</span>{% endif %}
+                        <a href="https://x.com/intent/user?user_id={{ item.user_id }}" target="_blank" rel="noopener noreferrer">{{ "去 X 取关" if item.review == "unfollow" else "打开 X 主页" }} ↗</a>
+                    </div>
+                    {% if item.recent_posts %}
+                    <section class="recent-posts" aria-label="{{ item.label }} 的最近收藏">
+                        <h4>最近收藏</h4>
+                        <ul>
+                            {% for post in item.recent_posts %}
+                            {% set cover = post.article_cover_url or post.thumbnail_url %}
+                            <li{% if cover %} class="with-cover"{% endif %}>
+                                <a {{ x_post_attrs(post) }}>
+                                    {% if cover %}
+                                    <img src="{{ cover | local_image }}" loading="lazy" decoding="async" referrerpolicy="no-referrer" alt="">
+                                    {% endif %}
+                                    <span>{{ (post.article_title or post.text or '查看收藏 #' ~ post.tweet_id) | striptags | truncate(96, true, '…') }}</span>
+                                </a>
+                            </li>
+                            {% endfor %}
+                        </ul>
+                    </section>
+                    {% endif %}
+                    <details>
+                        <summary>备注和状态</summary>
+                        <form class="edit" method="post" action="{{ url_for('following_edit') }}">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                            <input type="hidden" name="user_id" value="{{ item.user_id }}">
+                            {{ keep_filters() }}
+                            <textarea name="note" rows="2" maxlength="2000" aria-label="{{ item.label }} 的备注" placeholder="为什么关注这个博主？">{{ item.note }}</textarea>
+                            <div class="controls">
+                                <select name="account_review" aria-label="{{ item.label }} 的整理状态">
+                                    {% for value, label in reviews.items() %}
+                                    <option value="{{ value }}"{% if item.review == value %} selected{% endif %}>{{ label }}</option>
+                                    {% endfor %}
+                                </select>
+                                <button type="submit" name="action" value="notes">保存</button>
+                            </div>
+                        </form>
+                    </details>
+                </div>
+            </article>
+        {% endfor %}
+        </div>

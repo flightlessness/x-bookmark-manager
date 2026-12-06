@@ -27,22 +27,78 @@ ADD_BOOKMARK = (
 )
 READ_REMOVE_BOOKMARK = REMOVE_BOOKMARK + ', button[aria-label="Bookmarked" i], button[aria-label$=". Bookmarked" i]'
 READ_ADD_BOOKMARK = ADD_BOOKMARK + ', button[aria-label="Bookmark" i]:not([aria-pressed="true"]):not([data-testid="removeBookmark"])'
-READ_BOOKMARK_STATE = """({tweetId, remove, add}) => {
+POST_DELETED = "deleted"
+POST_SUSPENDED = "suspended"
+POST_UNAVAILABLE = "unavailable"
+DELETED_POST_NOTICES = (
+    "This Post was deleted by the Post author",
+    "This Post was deleted",
+    "This Tweet was deleted by the Tweet author",
+    "This Tweet was deleted",
+    "此帖子已被作者删除",
+    "此帖子已被删除",
+    "此帖已被作者删除",
+    "这条帖子已被作者删除",
+    "這則貼文已被作者刪除",
+    "這則貼文已遭作者刪除",
+)
+POST_NOTICE_STATES = {
+    **dict.fromkeys(DELETED_POST_NOTICES, POST_DELETED),
+    **dict.fromkeys((
+        "This post is from a suspended account",
+        "This tweet is from a suspended account",
+        "此帖子来自已被冻结的账号",
+        "這則貼文來自已遭停權的帳號",
+        "このポストは凍結されたアカウントのものです",
+    ), POST_SUSPENDED),
+    **dict.fromkeys((
+        "This post is unavailable",
+        "This tweet is unavailable",
+        "This post is from an account that no longer exists",
+        "此帖子不可用",
+        "此帖子来自已停用的账号",
+        "此帖不可用",
+        "此推文不可用",
+        "此貼文無法使用",
+        "這則貼文無法顯示",
+        "このポストは表示できません",
+    ), POST_UNAVAILABLE),
+}
+POST_NOTICE_STATES = {text.lower(): state for text, state in POST_NOTICE_STATES.items()}
+POST_UNAVAILABLE_STATES = frozenset(POST_NOTICE_STATES.values())
+
+READ_BOOKMARK_STATE = """({tweetId, remove, add, postNotices, allowBookmarkState}) => {
     const path = `/status/${tweetId}`;
     if (!location.pathname.endsWith(path)) return null;
     const posts = new Set([...document.querySelectorAll("article a[href]")]
         .filter(link => link.pathname.endsWith(path))
         .map(link => link.closest("article")));
+    const visible = element => element.getClientRects().length
+        && getComputedStyle(element).visibility === "visible";
     const states = new Set();
     for (const post of posts) {
         for (const button of post.querySelectorAll(`${remove}, ${add}`)) {
-            if (button.closest("article") !== post || !button.getClientRects().length
-                || getComputedStyle(button).visibility !== "visible") continue;
+            if (button.closest("article") !== post || !visible(button)) continue;
             if (button.matches(remove)) states.add("bookmarked");
             if (button.matches(add)) states.add("unbookmarked");
         }
     }
-    return states.size === 1 ? states.values().next().value : null;
+    if (posts.size) return allowBookmarkState && states.size === 1 ? states.values().next().value : null;
+
+    // A notice on a quote or reply does not describe the requested post.
+    const column = document.querySelector('main [data-testid="primaryColumn"]');
+    if (!column) return null;
+    const cell = '[data-testid="cellInnerDiv"]';
+    const firstCell = column.querySelector(cell);
+    const firstArticle = column.querySelector("article");
+    for (const element of column.querySelectorAll("span, div")) {
+        if (element.children.length || element.closest("article, aside, nav, a, button, [role=button]")
+            || (element.closest(cell) && element.closest(cell) !== firstCell)
+            || (firstArticle && !(element.compareDocumentPosition(firstArticle) & Node.DOCUMENT_POSITION_FOLLOWING))) continue;
+        const text = element.textContent.trim().replace(/\\s+/g, " ").replace(/[.。]$/, "").toLowerCase();
+        if (Object.hasOwn(postNotices, text) && visible(element)) return postNotices[text];
+    }
+    return null;
 }"""
 
 
@@ -52,24 +108,28 @@ def bookmark_buttons(article):
 
 def open_post_for_verification(page, tweet_id, username):
     def navigate(path):
-        response = page.goto(
+        return page.goto(
             f"https://x.com{path}", wait_until="domcontentloaded", timeout=CHECK_TIMEOUT,
         )
-        return response is not None and response.ok
 
     if re.fullmatch(r"[A-Za-z0-9_]{1,15}", username or ""):
-        if navigate(f"/{username}/status/{tweet_id}"):
-            return True
+        response = navigate(f"/{username}/status/{tweet_id}")
+        if response is not None and response.ok:
+            return response
 
     return navigate(f"/i/status/{tweet_id}")
 
 
 def check_bookmark_state(page, tweet_id, username, account):
-    if not open_post_for_verification(page, tweet_id, username):
+    response = open_post_for_verification(page, tweet_id, username)
+    if response is None or (not response.ok and response.status not in {403, 404, 410}):
         return None
     state = page.wait_for_function(
         READ_BOOKMARK_STATE,
-        arg={"tweetId": tweet_id, "remove": READ_REMOVE_BOOKMARK, "add": READ_ADD_BOOKMARK},
+        arg={
+            "tweetId": tweet_id, "remove": READ_REMOVE_BOOKMARK, "add": READ_ADD_BOOKMARK,
+            "postNotices": POST_NOTICE_STATES, "allowBookmarkState": response.ok,
+        },
         timeout=CHECK_TIMEOUT,
     ).json_value()
     actual = current_x_account(page)
@@ -77,6 +137,8 @@ def check_bookmark_state(page, tweet_id, username, account):
         return None
     if actual != account:
         raise XWebError("核对期间 X 账号已切换。")
+    if state in POST_UNAVAILABLE_STATES:
+        return state
     return {"bookmarked": True, "unbookmarked": False}.get(state)
 
 

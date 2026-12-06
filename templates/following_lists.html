@@ -1,0 +1,147 @@
+{% from 'list_order.html' import order_button -%}
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>X List 同步 · X 收藏管理器</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='following.css') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='bookmark-dialog.css') }}">
+    {% include 'bookmark_theme_head.html' %}
+</head>
+<body>
+{% include 'bookmark_theme_control.html' %}
+<main>
+    <header class="page-header">
+        <a href="{{ url_for('index') }}">← 首页</a>
+        <h1>X List 同步</h1>
+    </header>
+    {% if message %}<p class="notice" role="status">{{ message }}</p>{% endif %}
+    <section class="panel" aria-labelledby="binding-title">
+        <h2 id="binding-title">绑定分组</h2>
+        <p>绑定后，单选一位博主加入该分组会在后台同步到 X List。预览会读取 X 上的成员，读写请求按你的 X 开发者项目计费。</p>
+        {% if can_authorize %}
+        <p><a href="{{ url_for('connect', purpose='lists') }}">{{ "重新授权 X List" if connected else "连接 X List" }}</a></p>
+        {% elif oauth_configured %}
+        <p class="muted">{{ "已连接 X List。" if connected else "请在 Mac 本机打开此页连接 X List。" }}</p>
+        {% else %}
+        <p class="muted">在 Mac 的 .env 配置 X_CLIENT_ID 和 X_REDIRECT_URI 后可连接。</p>
+        {% endif %}
+
+        {% if connected and groups|length > bindings|length %}
+        <form class="controls filters" action="{{ url_for('following_list_preview') }}" method="post">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <select name="group_id" aria-label="本地分组" required>
+                <option value="" disabled selected>选择尚未绑定的分组</option>
+                {% for group_id, name in groups.items() if group_id not in bindings %}
+                <option value="{{ group_id }}">{{ name }}</option>
+                {% endfor %}
+            </select>
+            <input type="text" name="list" aria-label="X List 链接或 ID" placeholder="X List 链接或数字 ID" maxlength="250" required>
+            <button type="submit">预览绑定</button>
+        </form>
+        {% elif not groups %}
+        <p class="muted">先在首页「管理分组」新建本地分组。</p>
+        {% endif %}
+
+        {% if preview %}
+        <div class="notice">
+            <h2>预览 {{ preview.group.name }} → {{ preview.name }}</h2>
+            <p>{{ "私密 List" if preview.private else "公开 List" }} · 本地 {{ preview.local_count }} 人 · X List {{ preview.remote_count }} 人 · 待加入 {{ preview.missing|length }} 人</p>
+            {% if preview.missing %}
+            <details open>
+                <summary>查看待加入成员</summary>
+                {{ order_button('missing-list-members') }}
+                <ul class="list-sync-members" id="missing-list-members">
+                    {% for item in preview.missing %}
+                    <li class="controls">
+                        <span>{{ item.display_name or item.username or item.user_id }}{% if item.display_name and item.username %} @{{ item.username }}{% endif %}</span>
+                        {% if preview.bound %}
+                        <form method="post" action="{{ url_for('following_list_action') }}">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                            <input type="hidden" name="group_id" value="{{ preview.group.id }}">
+                            <input type="hidden" name="list_id" value="{{ preview.list_id }}">
+                            <input type="hidden" name="user_id" value="{{ item.user_id }}">
+                            <button type="submit" name="action" value="sync" class="secondary">
+                                同步此人
+                            </button>
+                        </form>
+                        {% endif %}
+                    </li>
+                    {% endfor %}
+                </ul>
+            </details>
+            {% endif %}
+            {% if not preview.bound %}
+            <form action="{{ url_for('following_list_action') }}" method="post">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="token" value="{{ preview.token }}">
+                <label><input type="checkbox" name="sync_removals" value="1"> 同步移除由管理器加进 List 的成员</label>
+                <p class="muted">确认绑定后，可逐个同步上面的现有成员。</p>
+                <button type="submit" name="action" value="bind">确认绑定</button>
+            </form>
+            {% endif %}
+        </div>
+        {% endif %}
+    </section>
+
+    {% if bindings %}
+    <section class="panel" aria-labelledby="bound-title">
+        <h2 id="bound-title">已绑定</h2>
+        {{ order_button('list-bindings') }}
+        <div id="list-bindings">
+        {% for group_id, binding in bindings.items() %}
+        <div class="list-sync-binding">
+            <h3>{{ groups.get(group_id, "本地分组") }} → <a href="https://x.com/i/lists/{{ binding.list_id }}" target="_blank" rel="noopener noreferrer">{{ binding.list_name }} ↗</a></h3>
+            <div class="controls">
+                <form action="{{ url_for('following_list_preview') }}" method="post">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <input type="hidden" name="group_id" value="{{ group_id }}">
+                    <button type="submit" class="secondary">预览成员差异</button>
+                </form>
+                <form class="controls" action="{{ url_for('following_list_action') }}" method="post">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <input type="hidden" name="group_id" value="{{ group_id }}">
+                    <label><input type="checkbox" name="sync_removals" value="1"{% if binding.sync_removals %} checked{% endif %}> 同步移除</label>
+                    <button type="submit" name="action" value="settings" class="secondary">保存设置</button>
+                    <button type="submit" name="action" value="unbind" class="secondary"
+                            data-confirm="解除这个本地分组和 X List 的绑定？" disabled>解除绑定</button>
+                </form>
+            </div>
+        </div>
+        {% endfor %}
+        </div>
+    </section>
+    {% endif %}
+
+    {% if jobs %}
+    <section class="panel" aria-labelledby="jobs-title">
+        <header class="section-header">
+            <h2 id="jobs-title">同步记录</h2>
+            <a href="{{ url_for('following_lists', _anchor='jobs-title') }}">刷新状态</a>
+            {{ order_button('list-sync-jobs') }}
+        </header>
+        <ul class="list-sync-members" id="list-sync-jobs">
+            {% for job in jobs %}
+            <li>
+                <div class="controls">
+                    <span>{{ job.group_name }} · {{ job.label }} · {{ "加入" if job.action == "add" else "移除" }} · {{ job_status[job.status] }}</span>
+                    {% if job.status in ("error", "pending") %}
+                    <form action="{{ url_for('following_list_action') }}" method="post">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                        <input type="hidden" name="group_id" value="{{ job.group_id }}">
+                        <input type="hidden" name="user_id" value="{{ job.user_id }}">
+                        <button type="submit" name="action" value="retry" class="secondary">重试</button>
+                    </form>
+                    {% endif %}
+                </div>
+                {% if job.error %}<p class="muted">{{ job.error }}</p>{% endif %}
+            </li>
+            {% endfor %}
+        </ul>
+    </section>
+    {% endif %}
+</main>
+{% include 'bookmark_dialog.html' %}
+</body>
+</html>

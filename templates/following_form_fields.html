@@ -1,0 +1,5 @@
+{% macro keep_filters() -%}
+    {% for key, value in filters.items() %}
+    <input type="hidden" name="{{ key }}" value="{{ value }}">
+    {% endfor %}
+{%- endmacro %}

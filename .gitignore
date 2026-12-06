@@ -8,6 +8,8 @@ __pycache__/
 *.db-*
 *.db.*
 tokens.json
+tokens.lists.json
+/.token-*
 .DS_Store
 /bookmark_diagnostic_*.json
 

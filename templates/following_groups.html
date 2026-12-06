@@ -1,0 +1,25 @@
+{% from 'list_order.html' import order_button, order_field -%}
+<details id="following-groups" class="following-group-manager"{% if request.args.get('following_group_message') %} open{% endif %}>
+    <summary>管理分组</summary>
+    {% if request.args.get('following_group_message') %}<p class="notice" role="status">{{ request.args['following_group_message'] }}</p>{% endif %}
+    <form class="category-form" action="{{ url_for('following_group_action') }}" method="post">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        {{ order_field(order) }}
+        <input type="text" name="name" aria-label="新分组名称" placeholder="新分组名称" maxlength="80" required>
+        <button type="submit" name="action" value="create">新建分组</button>
+    </form>
+    {{ order_button('managed-following-groups') }}
+    <div id="managed-following-groups">
+    {% for group in following_groups %}
+    <form class="category-form" action="{{ url_for('following_group_action') }}" method="post">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        {{ order_field(order) }}
+        <input type="hidden" name="group_id" value="{{ group.id }}">
+        <input type="text" name="name" aria-label="分组 {{ group.name }} 的名称" value="{{ group.name }}" maxlength="80" required>
+        <button type="submit" name="action" value="rename" class="secondary">改名</button>
+        <button type="submit" name="action" value="delete" class="secondary" formnovalidate
+                data-confirm="删除本地「{{ group.name }}」分组？" disabled>删除分组</button>
+    </form>
+    {% endfor %}
+    </div>
+</details>

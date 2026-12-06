@@ -1,4 +1,12 @@
 {% macro post_text(item, fallback) -%}
+{% if item.x_post_unavailable_reason %}
+<p class="x-post-unavailable">
+    X 原帖不可用 · 已保留本地收藏
+    {%- if item.x_post_unavailable_reason == 'suspended' %} · 作者账号已被封禁
+    {%- elif item.x_post_unavailable_reason == 'deleted' %} · X 显示原帖已删除
+    {%- endif %}
+</p>
+{% endif %}
 <div class="post-text">
     {%- if item.article_url -%}
         <a href="{{ item.article_url }}" target="_blank" rel="noopener noreferrer">阅读 X Article ↗</a>

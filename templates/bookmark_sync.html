@@ -1,3 +1,4 @@
+{% from 'list_order.html' import order_button -%}
 <!doctype html>
 <html lang="zh-CN">
 <head>
@@ -76,7 +77,8 @@
         </ul>
         {% if confirmation %}
         <p>新增预览（最多 10 条）：</p>
-        <ul>
+        {{ order_button('report-samples') }}
+        <ul id="report-samples">
             {% for tweet_id in preview.samples %}
             <li><a href="https://x.com/i/web/status/{{ tweet_id }}" target="_blank" rel="noopener noreferrer">{{ tweet_id }}</a></li>
             {% endfor %}

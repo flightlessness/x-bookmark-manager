@@ -11,20 +11,20 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
-from tempfile import NamedTemporaryFile
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import requests
 import following
+import x_list_sync
 from flask import (
     Flask, abort, redirect, render_template, render_template_string, request, session,
     jsonify, send_from_directory, url_for, Response
 )
 from dotenv import load_dotenv
-from itsdangerous import BadData, URLSafeSerializer
+from itsdangerous import BadData, URLSafeSerializer, URLSafeTimedSerializer
 
 from bookmark_media import IMAGE_SUFFIXES, cache_image, cached_image_name, media_directory
-from chrome_control import delete_bookmark as x_delete_bookmark, verify_bookmark_states
+from chrome_control import POST_UNAVAILABLE_STATES, delete_bookmark as x_delete_bookmark, verify_bookmark_states
 from lan_access import install_lan_access, is_local_request, lan_details
 from scripts.diagnostics.bookmark_sync_diagnostic import (
     CaptureBusy, analyze_report, bookmark_order_timestamp, collect_report, has_sync_overlap,
@@ -39,7 +39,7 @@ from database import (
     prepare_delete, finalize_delete, fail_delete,
     get_deleted_bookmarks, restore_deleted_bookmark,
     get_bookmark_ids, get_x_bookmark_sync_head, get_remote_import_blocklist, import_remote_bookmarks,
-    get_tracked_x_bookmarks, archive_removed_x_bookmark,
+    get_tracked_x_bookmarks, archive_removed_x_bookmark, set_x_post_unavailable_reason,
     get_bookmark_categories, create_bookmark_category, rename_bookmark_category,
     delete_bookmark_category, assign_bookmark_category, get_bookmark_category_counts,
     lan_password_required, set_lan_password_required,
@@ -59,6 +59,7 @@ REDIRECT_URI = os.getenv("X_REDIRECT_URI")
 AUTHORIZE_URL = "https://x.com/i/oauth2/authorize"
 TOKEN_URL = "https://api.x.com/2/oauth2/token"
 TOKEN_FILE = Path(__file__).parent / "tokens.json"
+LIST_TOKEN_FILE = TOKEN_FILE.with_name("tokens.lists.json")
 
 SCOPES = [
     "bookmark.read",
@@ -87,6 +88,7 @@ LISTEN_HOST = "0.0.0.0" if LAN_ACCESS_PASSWORD else "127.0.0.1"
 install_lan_access(app, LAN_ACCESS_PASSWORD, lan_password_required)
 
 init_db()
+x_list_sync.recover_interrupted()
 
 # 单进程后台任务状态。收藏内容仍逐条写入 SQLite，因此中途停止也不会丢失已完成结果。
 fetch_lock = threading.Lock()
@@ -275,6 +277,7 @@ HTML = """
 {% from 'post_text.html' import post_text -%}
 {% from 'x_post_links.html' import x_post_attrs, x_post_web_fallback with context -%}
 {% from 'bookmark_categories.html' import category_navigation, category_options, category_view_fields with context -%}
+{% from 'list_order.html' import order_button, order_field, order_link -%}
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -369,6 +372,10 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .category-tabs span { opacity: .75; }
 .category-manager { margin: 0 0 14px; }
 .category-manager summary, .card-category summary { color: var(--link); font-size: 13px; cursor: pointer; overflow-wrap: anywhere; }
+.following-group-manager { margin: 12px 0; }
+.following-group-manager summary { color: var(--link); cursor: pointer; }
+.following-group-manager .category-form { flex-wrap: wrap; max-width: 470px; }
+.following-group-manager input[type="text"] { flex: 1 1 145px; }
 .category-form { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
 .category-form input[type="text"], .category-form select { min-width: 0; padding: 8px; }
 .category-form button { margin: 0; flex-shrink: 0; padding: 8px 11px; font-size: 13px; }
@@ -450,7 +457,8 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 <div class="panel">
     <h1>X 收藏管理器</h1>
     <p class="muted">把散落的收藏，变成自己的视觉化知识库。</p>
-    <p><a href="{{ url_for('following_home') }}">我的关注</a> · <a href="/trash" style="color:var(--link); text-decoration:none; font-size:14px;">打开回收站 ↗</a> · <a href="{{ url_for('sync_home') }}">同步 X 收藏</a></p>
+    <p><a href="{{ url_for('following_home') }}">我的关注</a> · <a href="{{ url_for('following_lists') }}">X List 同步</a> · <a href="/trash" style="color:var(--link); text-decoration:none; font-size:14px;">打开回收站 ↗</a> · <a href="{{ url_for('sync_home') }}">同步 X 收藏</a></p>
+    {% include 'following_groups.html' %}
     {% if phone_access %}
     <details id="phone-access"{% if request.args.get('phone_access') == '1' %} open{% endif %}>
         <summary>手机局域网访问 · {{ "需密码" if phone_access.password_required else "免密码" }}</summary>
@@ -519,6 +527,8 @@ button:disabled { opacity: .45; cursor: not-allowed; }
     <p class="muted">
         删除、私密或暂时无法访问的帖子也可能出现在这里。可单条重试，也可使用上方的自动重试。
     </p>
+    {{ order_button('failed-bookmarks') }}
+    <div id="failed-bookmarks">
     {% for item in failed_bookmarks %}
     <div style="padding:14px 0; border-bottom:1px solid var(--line);">
         <div style="font-weight:600; margin-bottom:6px;">Tweet ID：{{ item.tweet_id }}</div>
@@ -532,12 +542,14 @@ button:disabled { opacity: .45; cursor: not-allowed; }
             <a {{ x_post_attrs(item) }} style="color:var(--link); font-size:13px;">打开原帖 ↗</a>
             {{ x_post_web_fallback(item) }}
             <form action="/retry-one" method="post" style="margin:0;">
+                {{ order_field(order) }}
                 <input type="hidden" name="tweet_id" value="{{ item.tweet_id }}">
                 <button type="submit" style="margin:0; padding:7px 13px; font-size:12px;">重试这条</button>
             </form>
         </div>
     </div>
     {% endfor %}
+    </div>
 
     <div style="display:flex; justify-content:flex-end; padding-top:14px;">
         <button type="button"
@@ -551,6 +563,7 @@ button:disabled { opacity: .45; cursor: not-allowed; }
     <h2>导入 Notes 收藏</h2>
     <p class="muted">将 Notes 中的 Markdown 内容复制到下面。已存在的收藏会自动去重。</p>
     <form action="/import-notes" method="post">
+        {{ order_field(order) }}
         <textarea name="notes" placeholder="粘贴 Notes 中的 X 收藏链接..." required></textarea>
         <button type="submit">导入收藏到本地</button>
     </form>
@@ -560,6 +573,9 @@ button:disabled { opacity: .45; cursor: not-allowed; }
     <div class="topline">
         <h2>我的收藏</h2>
         <span class="muted small" id="visible-bookmark-count">{{ bookmarks|length }} 条显示结果</span>
+        {{ order_link(url_for('index', q=query or none, author=selected_author.key if selected_author else none,
+                             category=selected_category or none, manage_categories=1 if manage_categories else none,
+                             order=none if order else 'reverse', _anchor='my-bookmarks'), order) }}
     </div>
     {% if category_message %}<div class="notice" role="status">{{ category_message }}</div>{% endif %}
     <div class="notice" id="delete-job" data-status-url="{{ url_for('delete_bookmarks_status') }}" hidden>
@@ -567,6 +583,7 @@ button:disabled { opacity: .45; cursor: not-allowed; }
         <div id="delete-job-error" hidden></div>
     </div>
     <form action="/" method="get">
+        {{ order_field(order) }}
         {% if selected_author %}<input type="hidden" name="author" value="{{ selected_author.key }}">{% endif %}
         {% if selected_category %}<input type="hidden" name="category" value="{{ selected_category }}">{% endif %}
         <input type="text" name="q" value="{{ query }}"
@@ -576,6 +593,7 @@ button:disabled { opacity: .45; cursor: not-allowed; }
     {{ category_navigation() }}
     {% if authors %}
     <form class="author-filter" action="/" method="get">
+        {{ order_field(order) }}
         <input type="hidden" name="q" value="{{ query }}">
         {% if selected_category %}<input type="hidden" name="category" value="{{ selected_category }}">{% endif %}
         <label for="author-filter">博主</label>
@@ -625,7 +643,7 @@ button:disabled { opacity: .45; cursor: not-allowed; }
                 <div class="author">
                     {% set author_group = author_by_post.get(item.tweet_id) %}
                     {% if author_group %}
-                    <a class="author-avatar-link" href="{{ url_for('index', author=author_group.key, _anchor='my-bookmarks') }}"
+                    <a class="author-avatar-link" href="{{ url_for('index', author=author_group.key, order=order, _anchor='my-bookmarks') }}"
                        aria-label="查看 {{ author_group.label }} 的全部收藏">
                     {% endif %}
                     {% if item.author_avatar %}
@@ -678,9 +696,7 @@ button:disabled { opacity: .45; cursor: not-allowed; }
                                value="{{ item.tweet_id }}">
                         <input type="hidden" name="csrf_token"
                                value="{{ csrf_token }}">
-                        <input type="hidden" name="q" value="{{ query }}">
-                        {% if selected_author %}<input type="hidden" name="author" value="{{ selected_author.key }}">{% endif %}
-                        {% if selected_category %}<input type="hidden" name="category" value="{{ selected_category }}">{% endif %}
+                        {{ category_view_fields() }}
                         <button type="submit" disabled
                                 style="background:var(--danger); margin:0; padding:7px 12px; font-size:12px;">
                             取消收藏
@@ -801,6 +817,7 @@ updateProgress();
 TRASH_HTML = """
 {% from 'post_text.html' import post_text -%}
 {% from 'x_post_links.html' import x_post_attrs, x_post_web_fallback with context -%}
+{% from 'list_order.html' import order_field, order_link -%}
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -1011,8 +1028,9 @@ button:disabled { opacity: .45; cursor: not-allowed; }
     {% endif %}
 </div>
 
-<div class="panel">
+<div class="panel" id="trash-history">
     <h2>删除历史（{{ deleted_bookmarks|length }}）</h2>
+    {{ order_link(url_for('trash_route', order=none if order else 'reverse', _anchor='trash-history'), order) }}
 
     {% if deleted_bookmarks %}
     <div class="grid">
@@ -1095,6 +1113,7 @@ button:disabled { opacity: .45; cursor: not-allowed; }
                     <form action="/restore-bookmark" method="post"
                           style="margin:0;"
                           data-confirm="确定将这条记录恢复到本地收藏库吗？">
+                        {{ order_field(order) }}
                         <input type="hidden" name="tweet_id"
                                value="{{ item.tweet_id }}">
                         <input type="hidden" name="csrf_token"
@@ -1235,6 +1254,10 @@ def bookmark_image(name):
     return response
 
 
+def list_order(values):
+    return "reverse" if values.get("order") == "reverse" else None
+
+
 def render_home(message="", query="", author="", category="", category_message="", manage_categories=False):
     all_bookmarks = get_all_bookmarks()
     groups = bookmark_author_groups(all_bookmarks)
@@ -1269,12 +1292,15 @@ def render_home(message="", query="", author="", category="", category_message="
             or q in (item.get("author_username") or "").lower()
         ]
 
+    order = list_order(request.values)
     return render_template_string(
         HTML,
         count=count_bookmarks(),
-        bookmarks=visible_bookmarks,
+        bookmarks=visible_bookmarks[::-1] if order else visible_bookmarks,
+        order=order,
         authors=authors,
         following_ids=following.following_ids(),
+        following_groups=following.get_groups(),
         author_by_post={item["tweet_id"]: group for group in authors for item in group["bookmarks"]},
         content_type_names=CONTENT_TYPE_NAMES,
         selected_author=selected_author,
@@ -1328,7 +1354,7 @@ def category_redirect(message, *, manage=False):
     return redirect(url_for(
         "index", q=request.form.get("q") or None, author=request.form.get("author") or None,
         category=request.form.get("category") or None, category_message=message,
-        manage_categories=1 if manage else None, _anchor="my-bookmarks",
+        manage_categories=1 if manage else None, order=list_order(request.form), _anchor="my-bookmarks",
     ), code=303)
 
 
@@ -1436,7 +1462,7 @@ def reconcile_removed_bookmarks(report, tracked, cdp_url):
     candidates = {
         tweet_id: item["author_username"]
         for tweet_id, item in tracked.items()
-        if tweet_id not in observed_ids and (
+        if (tweet_id not in observed_ids or item["x_post_unavailable_reason"]) and (
             item["x_bookmark_account"] == account
             or (item["x_bookmark_account"] is None and legacy_matches)
         )
@@ -1449,27 +1475,36 @@ def reconcile_removed_bookmarks(report, tracked, cdp_url):
     if not candidates:
         return 0, legacy_message or "未发现需要复查的 X 收藏。"
 
-    removed = still_bookmarked = 0
+    removed = still_bookmarked = unavailable = visible = 0
     interruption = ""
-    update_sync_state(message=f"正在逐条核对 X 上缺少的 {len(candidates)} 条收藏。")
+    update_sync_state(message=f"正在逐条核对 {len(candidates)} 条缺失或标为不可用的收藏。")
     with closing(verify_bookmark_states(candidates, account, cdp_url=cdp_url)) as results:
         try:
             for index, (tweet_id, bookmarked) in enumerate(results, start=1):
-                if bookmarked is False:
-                    removed += archive_removed_x_bookmark(tweet_id, account, allow_legacy=legacy_matches)
-                elif bookmarked is True:
-                    still_bookmarked += 1
+                if bookmarked is True or bookmarked is False:
+                    if tracked[tweet_id]["x_post_unavailable_reason"]:
+                        set_x_post_unavailable_reason(tweet_id, None)
+                    if bookmarked is True:
+                        still_bookmarked += 1
+                    elif tweet_id in observed_ids:
+                        visible += 1
+                    else:
+                        removed += archive_removed_x_bookmark(tweet_id, account, allow_legacy=legacy_matches)
+                elif bookmarked in POST_UNAVAILABLE_STATES:
+                    unavailable += set_x_post_unavailable_reason(tweet_id, bookmarked)
                 update_sync_state(
-                    message=f"核对取消收藏 {index} / {len(candidates)}，已移入回收站 {removed} 条。",
+                    message=f"核对收藏 {index} / {len(candidates)}，已移入回收站 {removed} 条。",
                     removed=removed,
                 )
         except XWebError as exc:
             interruption = str(exc)
 
-    unsettled = len(candidates) - removed - still_bookmarked
+    unsettled = len(candidates) - removed - still_bookmarked - unavailable - visible
+    unavailable_message = f"原帖不可用，已保留本地收藏 {unavailable} 条，" if unavailable else ""
+    visible_message = f"恢复可见并保留 {visible} 条，" if visible else ""
     return removed, (
         f"已移入回收站 {removed} 条，X 上仍收藏 {still_bookmarked} 条，"
-        f"未能确认而保留 {unsettled} 条。{interruption}{legacy_message}"
+        f"{unavailable_message}{visible_message}未能确认而保留 {unsettled} 条。{interruption}{legacy_message}"
     )
 
 
@@ -1555,12 +1590,15 @@ def form_csrf_valid():
 
 
 def following_filters(values):
-    return {key: values[key] for key in ("q", "scope", "group", "review", "change", "account", "page")
-            if values.get(key)}
+    filters = {key: values[key] for key in ("q", "scope", "group", "review", "change", "account")
+               if values.get(key)}
+    if order := list_order(values):
+        filters["order"] = order
+    return filters
 
 
-def render_following(preview=None, message="", status=200):
-    filters = following_filters(request.args)
+def render_following(preview=None, message="", status=200, fragment=False):
+    filters = following_filters(request.values)
     accounts, groups, latest = following.accounts_and_groups()
     authors = bookmark_author_groups(get_all_bookmarks())
     query = filters.get("q", "").strip().removeprefix("@").casefold()
@@ -1585,7 +1623,10 @@ def render_following(preview=None, message="", status=200):
         item["bookmark_count"] = len(author["bookmarks"]) if author else 0
         item["avatar"] = next((post["author_avatar"] for post in author["bookmarks"] if post["author_avatar"]), "") if author else ""
         selection.append(item)
-    selection.sort(key=lambda item: (-item["bookmark_count"], item["label"].casefold(), item["user_id"]))
+    selection.sort(
+        key=lambda item: (-item["bookmark_count"], item["label"].casefold(), item["user_id"]),
+        reverse=bool(filters.get("order")),
+    )
     page_size = 40
     pages = max(1, (len(selection) + page_size - 1) // page_size)
     page = min(pages, max(1, request.args.get("page", 1, type=int)))
@@ -1593,18 +1634,24 @@ def render_following(preview=None, message="", status=200):
     for item in page_accounts:
         avatar = cached_image_name(item["avatar"])
         item["avatar"] = url_for("bookmark_image", name=avatar) if avatar else ""
+        author = authors.get(f'id:{item["user_id"]}')
+        item["recent_posts"] = author["bookmarks"][:3] if author else []
+    next_url = url_for("following_home", **filters, page=page + 1) if page < pages else ""
+    order_url = url_for("following_home", **{**filters, "order": None if "order" in filters else "reverse"},
+                        _anchor="accounts")
     return render_template(
-        "following.html", preview=preview, message=message or request.args.get("message", ""),
+        "following_cards.html" if fragment else "following.html",
+        preview=preview, message=message or request.args.get("message", ""),
         accounts=page_accounts, matches=len(selection),
         listed=sum(item["listed"] for item in accounts.values()), groups=groups, latest=latest,
-        filters=filters, page=page, pages=pages, reviews=following.REVIEWS, changes=following.CHANGES,
+        filters=filters, next_url=next_url, order_url=order_url, reviews=following.REVIEWS, changes=following.CHANGES,
         csrf_token=get_csrf_token(),
     ), status
 
 
 @app.get("/following")
 def following_home():
-    return render_following()
+    return render_following(fragment=request.args.get("fragment") == "1")
 
 
 @app.post("/following/preview")
@@ -1621,7 +1668,7 @@ def following_preview():
     session["following_preview"] = token
     return render_following(preview={
         "token": token, "counts": counts, "total": len(payload["accounts"]),
-        "can_compare": payload["can_compare"], "duplicates": payload["duplicates"],
+        "duplicates": payload["duplicates"],
     })
 
 
@@ -1633,11 +1680,12 @@ def following_import():
     if not token or token != session.get("following_preview"):
         return render_following(message="请重新预览关注文件。", status=400)
     try:
-        following.confirm_import(token, request.form.get("complete") == "1")
+        following.confirm_import(token)
     except following.ImportError as exc:
         return render_following(message=str(exc), status=400)
     session.pop("following_preview", None)
-    return redirect(url_for("following_home", message="已导入关注清单。"), code=303)
+    return redirect(url_for("following_home", order=list_order(request.form),
+                            message="已用新文件更新当前关注清单。"), code=303)
 
 
 @app.post("/following/groups")
@@ -1654,11 +1702,15 @@ def following_group_action():
     try:
         if action == "create":
             following.create_group(name)
-        elif not following.update_group(group_id, None if action == "delete" else name):
-            return redirect(url_for("following_home", message="分组已不存在。"), code=303)
+            message = "已新建分组。"
+        elif following.update_group(group_id, None if action == "delete" else name):
+            message = "已保存分组。"
+        else:
+            message = "分组已不存在，或仍有 List 操作正在执行。"
     except sqlite3.IntegrityError:
-        return redirect(url_for("following_home", message="这个分组名称已经存在。"), code=303)
-    return redirect(url_for("following_home", message="已保存分组。"), code=303)
+        message = "这个分组名称已经存在。"
+    return redirect(url_for("index", following_group_message=message, order=list_order(request.form),
+                            _anchor="following-groups"), code=303)
 
 
 @app.post("/following/edit")
@@ -1681,9 +1733,160 @@ def following_edit():
         action == "notes" and (len(ids) != 1 or len(note) > 2000)
     ):
         abort(400)
-    saved = following.edit_accounts(ids, action, group_id=group_id, review=review, note=note)
-    message = "已保存。" if saved else "请选择有效的分组。"
+    saved, queued = following.edit_accounts(
+        ids, action, group_id=group_id, review=review, note=note, sync_change=x_list_sync.queue_change,
+    )
+    if queued:
+        start_x_list_worker()
+        message = "分组已保存，正在后台同步到 X List。"
+    elif saved and action in {"add", "remove"} and len(ids) > 1:
+        message = "批量分组已保存到本地。"
+    else:
+        message = "已保存。" if saved else "请选择有效的分组。"
     return redirect(url_for("following_home", **filters, message=message, _anchor="accounts"), code=303)
+
+
+list_worker_lock = threading.Lock()
+list_worker_active = False
+
+
+def x_lists_client():
+    return x_list_sync.XListsClient(x_list_sync.access_token(LIST_TOKEN_FILE, CLIENT_ID, TOKEN_URL))
+
+
+def run_x_list_worker():
+    global list_worker_active
+    while True:
+        with list_worker_lock:
+            try:
+                job = x_list_sync.claim()
+            except sqlite3.Error:
+                app.logger.exception("无法读取 X List 同步任务")
+                job = None
+            if job is None:
+                list_worker_active = False
+                return
+        managed, error = bool(job["managed"]), ""
+        try:
+            if job["action"] != "remove" or (job["managed"] and job["sync_removals"]):
+                managed = x_lists_client().apply(job)
+        except x_list_sync.ListSyncError as exc:
+            error = str(exc)
+        except Exception:
+            app.logger.exception("X List 同步失败")
+            error = "List 同步遇到本地错误，请先核对 X List。"
+
+        try:
+            x_list_sync.finish(job, managed, error)
+        except sqlite3.Error:
+            app.logger.exception("无法保存 X List 同步结果")
+            error = "无法保存 List 同步结果。"
+        if error:
+            with list_worker_lock:
+                list_worker_active = False
+            return
+
+
+def start_x_list_worker():
+    global list_worker_active
+    with list_worker_lock:
+        if list_worker_active:
+            return
+        try:
+            list_worker_active = True
+            threading.Thread(target=run_x_list_worker, daemon=True).start()
+        except RuntimeError:
+            list_worker_active = False
+            app.logger.exception("无法启动 X List 同步任务")
+
+
+def render_following_lists(preview=None, message="", status=200):
+    groups, bindings, jobs = x_list_sync.list_overview()
+    return render_template(
+        "following_lists.html", groups=groups, bindings=bindings, jobs=jobs, preview=preview,
+        csrf_token=get_csrf_token(), message=message or request.args.get("message", ""),
+        can_authorize=bool(CLIENT_ID and REDIRECT_URI and is_local_request()),
+        oauth_configured=bool(CLIENT_ID and REDIRECT_URI),
+        connected=bool(x_list_sync.read_tokens(LIST_TOKEN_FILE).get("access_token")),
+        job_status={"pending": "待处理", "running": "同步中", "done": "已核对", "error": "同步失败"},
+    ), status
+
+
+@app.get("/following/lists")
+def following_lists():
+    return render_following_lists()
+
+
+def list_preview_signer():
+    return URLSafeTimedSerializer(app.secret_key, salt="following-list-preview")
+
+
+@app.post("/following/lists/preview")
+def following_list_preview():
+    if not form_csrf_valid():
+        abort(400)
+    group_id = parse_category_id(request.form.get("group_id", ""))
+    group, binding, members = x_list_sync.binding_details(group_id)
+    if not group:
+        return render_following_lists(message="请选择本地分组。", status=400)
+    value = request.form.get("list", "").strip()
+    match = re.fullmatch(
+        r"(?:https://(?:(?:www\.)?x\.com|(?:www\.)?twitter\.com)/i/lists/)?"
+        r"([1-9][0-9]{0,19})(?:[/?#].*)?", value,
+    )
+    list_id = binding["list_id"] if binding else match[1] if match else None
+    if not list_id:
+        return render_following_lists(message="请输入 X List 链接或数字 ID。", status=400)
+    try:
+        client = x_lists_client()
+        owner_id = client.owner_id()
+        name, private = client.owned_list(list_id, owner_id)
+        if binding and binding["owner_id"] != owner_id:
+            raise x_list_sync.ListSyncError("当前授权账号与绑定 List 的账号不一致。")
+        remote = set().union(*client.member_pages(list_id))
+    except x_list_sync.ListSyncError as exc:
+        return render_following_lists(message=str(exc), status=409)
+    missing = [item for item in members if item["user_id"] not in remote]
+    return render_following_lists(preview={
+        "group": group, "list_id": list_id, "name": name, "private": private, "bound": bool(binding),
+        "local_count": len(members), "remote_count": len(remote), "missing": missing,
+        "token": list_preview_signer().dumps([group_id, list_id, owner_id, name]) if not binding else "",
+    })
+
+
+@app.post("/following/lists/action")
+def following_list_action():
+    if not form_csrf_valid():
+        abort(400)
+    action = request.form.get("action")
+    group_id = parse_category_id(request.form.get("group_id", ""))
+    user_id = request.form.get("user_id", "")
+    list_id = request.form.get("list_id", "")
+    removals = request.form.get("sync_removals") == "1"
+    queued = False
+    try:
+        if action == "bind":
+            group_id, list_id, owner_id, name = list_preview_signer().loads(request.form.get("token", ""), max_age=600)
+            x_list_sync.bind(group_id, list_id, owner_id, name, removals)
+            message = "已绑定。之后单独调整一位博主的分组时会自动同步。"
+        elif action in {"settings", "unbind"} and group_id:
+            saved = x_list_sync.change_binding(group_id, unbind=action == "unbind", sync_removals=removals)
+            message = "已保存绑定设置。" if saved else "绑定已不存在，或该分组仍在同步。"
+        elif action == "sync" and group_id and following.USER_ID.fullmatch(user_id):
+            queued = x_list_sync.queue_member(group_id, user_id, list_id)
+            message = "该成员已提交后台同步。" if queued else "成员或绑定已变更，请重新选择。"
+        elif action == "retry" and group_id and following.USER_ID.fullmatch(user_id):
+            queued = x_list_sync.retry_job(group_id, user_id)
+            message = "已提交后台重试。" if queued else "此操作已无法重试，请核对分组和绑定设置。"
+        else:
+            abort(400)
+    except BadData:
+        return render_following_lists(message="预览已失效，请重新预览。", status=400)
+    except sqlite3.IntegrityError:
+        return render_following_lists(message="这个分组或 X List 已被绑定，请检查现有绑定。", status=409)
+    if queued:
+        start_x_list_worker()
+    return redirect(url_for("following_lists", message=message), code=303)
 
 
 def render_sync(message="", preview=None, confirmation=None):
@@ -1798,9 +2001,12 @@ def sync_import():
 
 @app.route("/trash")
 def trash_route():
+    order = list_order(request.args)
+    deleted_bookmarks = get_deleted_bookmarks()
     return render_template_string(
         TRASH_HTML,
-        deleted_bookmarks=get_deleted_bookmarks(),
+        deleted_bookmarks=deleted_bookmarks[::-1] if order else deleted_bookmarks,
+        order=order,
         message=request.args.get("message", ""),
         csrf_token=get_csrf_token()
     )
@@ -1811,44 +2017,35 @@ def restore_bookmark_route():
     submitted_token = request.form.get("csrf_token", "")
     expected_token = session.get("csrf_token", "")
 
+    def back_to_trash(message):
+        return redirect(url_for("trash_route", message=message, order=list_order(request.form)))
+
     if (
         not expected_token
         or not submitted_token
         or not secrets.compare_digest(submitted_token, expected_token)
     ):
-        return redirect("/trash?" + urlencode({
-            "message": "请求验证失败，请刷新页面后重试。"
-        }))
+        return back_to_trash("请求验证失败，请刷新页面后重试。")
 
     tweet_id = request.form.get("tweet_id", "").strip()
 
     if not tweet_id.isdigit():
-        return redirect("/trash?" + urlencode({
-            "message": "Tweet ID 格式不正确。"
-        }))
+        return back_to_trash("Tweet ID 格式不正确。")
 
     try:
         if bookmark_exists(tweet_id):
-            return redirect("/trash?" + urlencode({
-                "message": "这条帖子已经存在于本地收藏库，没有覆盖现有记录。"
-            }))
+            return back_to_trash("这条帖子已经存在于本地收藏库，没有覆盖现有记录。")
 
         restored = restore_deleted_bookmark(tweet_id)
 
     except Exception:
         app.logger.exception("恢复本地收藏时发生数据库错误")
-        return redirect("/trash?" + urlencode({
-            "message": "恢复失败，请检查本地数据库。"
-        }))
+        return back_to_trash("恢复失败，请检查本地数据库。")
 
     if not restored:
-        return redirect("/trash?" + urlencode({
-            "message": "没有找到这条删除历史记录。"
-        }))
+        return back_to_trash("没有找到这条删除历史记录。")
 
-    return redirect("/trash?" + urlencode({
-        "message": "已恢复到本地收藏库。X 端收藏状态没有改变。"
-    }))
+    return back_to_trash("已恢复到本地收藏库。X 端收藏状态没有改变。")
 
 
 def remove_one_bookmark(tweet_id):
@@ -1985,7 +2182,7 @@ def delete_bookmark_route():
         return jsonify(message=message), status
     if status in {200, 502}:
         return redirect(url_for("index", message=message, q=query or None, author=author or None,
-                                category=category or None))
+                                category=category or None, order=list_order(request.form)))
     return render_home(message, query=query, author=author, category=category), status
 
 
@@ -2111,6 +2308,17 @@ def connect():
     if not CLIENT_ID or not REDIRECT_URI:
         return "配置缺失：请检查 .env。", 500
 
+    for_lists = request.args.get("purpose") == "lists"
+    if for_lists and not is_local_request():
+        abort(403)
+
+    callback_url = urlsplit(REDIRECT_URI)
+    if (for_lists and callback_url.scheme in {"http", "https"}
+            and callback_url.hostname in {"localhost", "127.0.0.1", "::1"}
+            and callback_url.username is None
+            and request.host_url != f"{callback_url.scheme}://{callback_url.netloc}/"):
+        return redirect(f"{callback_url.scheme}://{callback_url.netloc}{url_for('connect', purpose='lists')}")
+
     verifier = secrets.token_urlsafe(64)
     challenge = base64.urlsafe_b64encode(
         hashlib.sha256(verifier.encode("ascii")).digest()
@@ -2118,12 +2326,13 @@ def connect():
     state = secrets.token_urlsafe(32)
     session["oauth_state"] = state
     session["code_verifier"] = verifier
+    session["oauth_lists"] = for_lists
 
     params = {
         "response_type": "code",
         "client_id": CLIENT_ID,
         "redirect_uri": REDIRECT_URI,
-        "scope": " ".join(SCOPES),
+        "scope": " ".join(x_list_sync.LIST_SCOPES if for_lists else SCOPES),
         "state": state,
         "code_challenge": challenge,
         "code_challenge_method": "S256",
@@ -2139,11 +2348,24 @@ def callback():
 
     code = request.args.get("code")
     returned_state = request.args.get("state")
-    expected_state = session.pop("oauth_state", None)
-    verifier = session.pop("code_verifier", None)
+    expected_state = session.get("oauth_state")
+    verifier = session.get("code_verifier")
+    for_lists = session.get("oauth_lists", False)
 
-    if not code or not expected_state or returned_state != expected_state or not verifier:
-        return "授权验证失败，请返回首页重新连接。", 400
+    if not code or not returned_state:
+        return Response("X 授权回调缺少必要参数。请从管理器重新发起连接。", status=400, mimetype="text/plain")
+    if not expected_state or not verifier:
+        return Response(
+            "找不到发起授权的浏览器会话。请在 Mac 上用同一个浏览器打开回调地址对应的管理器，重新连接 X。",
+            status=400, mimetype="text/plain",
+        )
+    if returned_state != expected_state:
+        return Response("这次回调和最近发起的授权不匹配。请完成最近一次连接。", status=400, mimetype="text/plain")
+    if for_lists and not is_local_request():
+        abort(403)
+    session.pop("oauth_state", None)
+    session.pop("code_verifier", None)
+    session.pop("oauth_lists", None)
 
     try:
         response = requests.post(
@@ -2156,26 +2378,27 @@ def callback():
                 "code_verifier": verifier,
             },
             timeout=30,
+            allow_redirects=False,
         )
-        if not response.ok:
+        if not response.ok or response.is_redirect:
             return f"Token 交换失败，HTTP {response.status_code}。", 400
 
         token_data = response.json()
         if not isinstance(token_data, dict) or not token_data.get("access_token"):
             return "X 没有返回有效的访问令牌。", 502
+        if for_lists:
+            with x_list_sync.TOKEN_LOCK:
+                x_list_sync.save_list_tokens(LIST_TOKEN_FILE, token_data, " ".join(x_list_sync.LIST_SCOPES))
+            return redirect(url_for("following_lists", message="X List 授权已保存。"))
         try:
             token_data["expires_at"] = time.time() + int(token_data["expires_in"])
         except (KeyError, TypeError, ValueError, OverflowError):
             pass
-        with NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=TOKEN_FILE.parent,
-            prefix=".token-", delete_on_close=False,
-        ) as temporary:
-            json.dump(token_data, temporary, indent=2)
-            temporary.close()
-            os.replace(temporary.name, TOKEN_FILE)
+        x_list_sync.save_tokens(TOKEN_FILE, token_data)
         return redirect("/?message=X%20账号授权成功")
 
+    except x_list_sync.ListSyncError as exc:
+        return Response(str(exc), status=502, mimetype="text/plain")
     except requests.RequestException:
         return "连接 X 授权服务器失败。", 500
     except OSError:
