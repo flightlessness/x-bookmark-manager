@@ -14,6 +14,7 @@ from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
 import requests
+import database
 import following
 import x_list_sync
 from flask import (
@@ -29,7 +30,8 @@ from lan_access import install_lan_access, is_local_request, lan_details
 from scripts.diagnostics.bookmark_sync_diagnostic import (
     CaptureBusy, analyze_report, bookmark_order_timestamp, collect_report, has_sync_overlap,
 )
-from x_web import XWebError
+from scripts.sites_upload import start_if_enabled
+from x_web import XResultUnknown, XWebError
 
 from database import (
     init_db, count_bookmarks, save_bookmark,
@@ -89,6 +91,9 @@ install_lan_access(app, LAN_ACCESS_PASSWORD, lan_password_required)
 
 init_db()
 x_list_sync.recover_interrupted()
+
+# Only a verified first upload enables the Mac mirror. Temporary test databases stay isolated.
+start_if_enabled(database.DB_PATH)
 
 # 单进程后台任务状态。收藏内容仍逐条写入 SQLite，因此中途停止也不会丢失已完成结果。
 fetch_lock = threading.Lock()
@@ -1085,6 +1090,8 @@ button:disabled { opacity: .45; cursor: not-allowed; }
                             <span class="status synced">已同步取消 X 收藏</span>
                         {% elif item.x_sync_status == 'removed_on_x' %}
                             <span class="status synced">已在 X 取消收藏</span>
+                        {% elif item.x_sync_status == 'unknown' %}
+                            <span class="status pending">待核对</span>
                         {% elif item.x_sync_status == 'error' %}
                             <span class="status error">取消收藏失败</span>
                         {% elif item.x_sync_status == 'pending' %}
@@ -2050,6 +2057,7 @@ def restore_bookmark_route():
 
 def remove_one_bookmark(tweet_id):
     try:
+        check_only = database.deletion_needs_check(tweet_id)
         prepared = prepare_delete(tweet_id)
     except Exception:
         app.logger.exception("准备取消收藏时，本地数据库发生错误")
@@ -2059,12 +2067,21 @@ def remove_one_bookmark(tweet_id):
         return "本地收藏中不存在这条帖子。", 404
 
     try:
-        x_delete_bookmark(tweet_id)
+        if check_only:
+            if not x_delete_bookmark(tweet_id, check_only=True):
+                message = "已核对，X 上仍为已收藏。可重新发起取消收藏。"
+                fail_delete(tweet_id, message)
+                return message, 409
+        else:
+            x_delete_bookmark(tweet_id)
+    except XResultUnknown as exc:
+        fail_delete(tweet_id, str(exc), unknown=True)
+        return str(exc), 502
     except XWebError as exc:
-        fail_delete(tweet_id, str(exc))
+        fail_delete(tweet_id, str(exc), unknown=check_only)
         return f"取消收藏失败：{exc}", 502
     except Exception:
-        fail_delete(tweet_id, "发生未预期的请求错误")
+        fail_delete(tweet_id, "发生未预期的请求错误", unknown=check_only)
         app.logger.exception("取消 X 收藏时发生未预期错误")
         return "取消收藏时发生错误，本地收藏已保留。", 502
 

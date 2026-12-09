@@ -118,5 +118,5 @@ Mac 需要保持开机且管理器正在运行。局域网入口使用 HTTP，�
 
 ## 回归测试
 
-在项目根目录运行 `python -m unittest discover -s tests -v`。测试使用临时 SQLite 和本地模拟数据，覆盖分页、旧报告保护、并发补全、回收站、OAuth 错误页和桌面退出。
+安装 Python 依赖和 Node.js 24 或更高版本后，在项目根目录运行 `make check`，执行 Sites 构建、网站测试、Python 回归和发布包检查。测试使用临时 SQLite 和本地模拟数据，覆盖分页、旧报告保护、并发补全、回收站、OAuth 错误页和桌面退出。
 
