@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>X 收藏管理器</title>
+<link rel="stylesheet" href="/style.css">
+<script defer src="/app.js">
+</script>
+</head>
+<body>
+<header>
+<div class="bar">
+<strong>
+<span class="mark" aria-hidden="true">𝕏</span> 收藏管理器</strong>
+<label>外观 <select id="theme">
+<option value="auto">跟随系统</option>
+<option value="light">浅色</option>
+<option value="dark">深色</option>
+</select>
+</label>
+</div>
+</header>
+<main>
+<nav aria-label="收藏库">
+<button id="library" aria-pressed="true">我的收藏</button>
+<button id="trash" aria-pressed="false">回收站</button>
+</nav>
+<section class="panel">
+<div class="title">
+<h1 id="heading">我的收藏</h1>
+<button id="manage">管理分类</button>
+</div>
+<div class="tools">
+<input type="search" id="query" placeholder="搜索正文、作者、链接或帖子 ID" aria-label="搜索收藏">
+<select id="authors" aria-label="筛选博主">
+<option value="">全部博主</option>
+</select>
+<button id="reverse" aria-pressed="false">倒序</button>
+</div>
+<div class="tabs" id="categories" aria-label="分类筛选">
+</div>
+<div class="results">
+<span id="count" role="status">正在读取收藏…</span>
+<button id="selectAll" hidden>选中筛选结果</button>
+</div>
+<div id="bulk" hidden>
+<span id="selected">
+</span>
+<select id="dest" aria-label="目标分类">
+</select>
+<button id="move">移动选中项</button>
+<button id="clear">取消选择</button>
+</div>
+<p id="status" role="status" aria-live="polite">
+</p>
+<div class="grid" id="cards">
+</div>
+<button id="more" hidden>显示更多</button>
+</section>
+</main>
+<dialog id="dialog">
+<form method="dialog">
+<div class="title">
+<h2>管理分类</h2>
+<button>关闭</button>
+</div>
+</form>
+<form id="newCategory" class="edit">
+<input id="newName" required maxlength="80" placeholder="新分类名称" aria-label="新分类名称">
+<button>新建</button>
+</form>
+<div id="editList">
+</div>
+<p id="dialogStatus" role="status">
+</p>
+</dialog>
+</body>
+</html>
