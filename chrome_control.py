@@ -8,7 +8,7 @@ from playwright.sync_api import (
 )
 
 from scripts.diagnostics.bookmark_sync_diagnostic import current_x_account
-from x_web import XWebError
+from x_web import XResultUnknown, XWebError
 
 
 CDP_URL = os.getenv(
@@ -168,7 +168,7 @@ def verify_bookmark_states(candidates, account, *, cdp_url=None):
         raise XWebError("Chrome 会话中断，未核实的收藏已保留。") from exc
 
 
-def delete_bookmark(tweet_id):
+def delete_bookmark(tweet_id, *, check_only=False):
     """
     Remove one X bookmark through the user's logged-in Chrome.
 
@@ -185,6 +185,7 @@ def delete_bookmark(tweet_id):
 
     tweet_url = f"https://x.com/i/web/status/{tweet_id}"
 
+    click_attempted = False
     browser = None
     page = None
 
@@ -266,8 +267,12 @@ def delete_bookmark(tweet_id):
                     "无法识别收藏按钮状态，已停止操作。"
                 )
 
+            if check_only:
+                return False
+
             print("[Chrome] Clicking remove bookmark once.")
 
+            click_attempted = True
             remove_button.first.click(timeout=10000)
 
             print("[Chrome] Waiting for X to update the page.")
@@ -292,15 +297,14 @@ def delete_bookmark(tweet_id):
             print("[Chrome] Bookmark removal confirmed.")
             return True
 
-    except XWebError:
-        raise
-
-    except PlaywrightTimeoutError:
-        raise XWebError(
-            "Chrome 页面操作超时，无法确认取消收藏结果。"
-        )
-
     except Exception as exc:
+        if click_attempted:
+            raise XResultUnknown("取消收藏结果待核对。再次提交将先读取 X 状态。") from exc
+        if isinstance(exc, XWebError):
+            raise
+        if isinstance(exc, PlaywrightTimeoutError):
+            raise XWebError("Chrome 页面操作超时。") from exc
+
         raise XWebError(
             f"Chrome 自动化发生错误：{type(exc).__name__}: "
             f"{str(exc)[:250]}"

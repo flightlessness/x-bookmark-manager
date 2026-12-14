@@ -19,3 +19,7 @@ tokens.lists.json
 *.bak
 *.bak_*
 /x_bookmark_ids*.json
+
+# Standalone download and private Chrome session
+/dist/
+/.runtime/

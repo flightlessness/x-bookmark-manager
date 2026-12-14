@@ -628,17 +628,25 @@ def finalize_delete(tweet_id):
         return True
 
 
-def fail_delete(tweet_id, error):
+def deletion_needs_check(tweet_id):
+    with database_session() as conn:
+        return conn.execute("""
+            SELECT 1 FROM deleted_bookmarks WHERE tweet_id = ?
+            AND x_sync_status IN ('pending', 'unknown')
+        """, (tweet_id,)).fetchone() is not None
+
+
+def fail_delete(tweet_id, error, *, unknown=False):
     """
     Keep the original bookmark and record the failed X operation.
     """
     with database_session() as conn:
         conn.execute("""
             UPDATE deleted_bookmarks
-            SET x_sync_status = 'error',
+            SET x_sync_status = ?,
                 x_sync_error = ?
             WHERE tweet_id = ?
-        """, (str(error)[:500], tweet_id))
+        """, ("unknown" if unknown else "error", str(error)[:500], tweet_id))
         classify_bookmark(conn, tweet_id)
 
 

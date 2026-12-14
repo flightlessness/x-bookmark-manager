@@ -1,4 +1,3 @@
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -141,6 +140,7 @@ def open_preview(context, web_url, report):
 
 
 def main(repo, support):
+    import fcntl
     from playwright.sync_api import Error as BrowserError, sync_playwright
     os.umask(0o077)
     support.mkdir(parents=True, exist_ok=True)

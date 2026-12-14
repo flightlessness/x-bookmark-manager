@@ -628,6 +628,41 @@ class AppTests(TestCase):
             self.assertEqual({row["tweet_id"]: row["x_sync_status"] for row in database.get_deleted_bookmarks()},
                              {"121": "synced", "122": "error"})
 
+    def test_lost_confirmation_rechecks_without_clicking_again(self):
+        database.save_bookmark({"tweet_id": "824"})
+        payload = {"tweet_id": "824", "csrf_token": self.csrf}
+        headers = {"Accept": "application/json"}
+        import chrome_control
+
+        with patch.object(chrome_control, "sync_playwright") as playwright:
+            browser = playwright.return_value.__enter__.return_value.chromium.connect_over_cdp.return_value
+            page = MagicMock()
+            browser.contexts = [SimpleNamespace(new_page=lambda: page)]
+            page.goto.return_value.status = 200
+            page.url = "https://x.com/i/status/824"
+            remove, add = MagicMock(), MagicMock()
+            remove.count.side_effect = [1, 1, 0]
+            add.count.return_value = 1
+            add.first.wait_for.side_effect = chrome_control.PlaywrightTimeoutError("fixture timeout")
+            with patch.object(chrome_control, "bookmark_buttons", return_value=(remove, add)):
+                response = self.client.post("/delete-bookmark", data=payload, headers=headers)
+                self.assertEqual(response.status_code, 502)
+                self.assertIn("待核对", response.json["message"])
+                self.assertTrue(database.bookmark_exists("824"))
+                self.assertEqual(database.get_deleted_bookmarks()[0]["x_sync_status"], "unknown")
+
+                # The delayed response still shows the old state. Only read on this retry.
+                response = self.client.post("/delete-bookmark", data=payload, headers=headers)
+                self.assertEqual(response.status_code, 409)
+                self.assertTrue(database.bookmark_exists("824"))
+                remove.first.click.assert_called_once()
+                response = self.client.post("/delete-bookmark", data=payload, headers=headers)
+                self.assertEqual(response.status_code, 200)
+                self.assertFalse(database.bookmark_exists("824"))
+                self.assertEqual(database.get_deleted_bookmarks()[0]["x_sync_status"], "synced")
+                self.client.post("/delete-bookmark", data=payload, headers=headers)
+                remove.first.click.assert_called_once()
+
     def test_following_import_and_organize_without_changing_bookmarks(self):
         def archive(*ids):
             records = [{"following": {"accountId": user_id}} for user_id in ids]
@@ -671,7 +706,21 @@ class AppTests(TestCase):
         groups = self.project.following.accounts_and_groups()[1]
         for group_id in groups:
             edit(action="add", user_id=["42"], group_id=group_id)
-        edit(action="notes", user_id="42", account_review="unfollow", note="以前收藏过教程")
+        with (
+            patch.object(self.project.x_list_sync, "queue_change") as queue_change,
+            patch.object(self.project, "start_x_list_worker") as start_worker,
+            patch("requests.sessions.Session.request") as http_request,
+            patch("chrome_control.sync_playwright") as chrome,
+        ):
+            edit(action="notes", user_id="42", account_review="unfollow", note="以前收藏过教程")
+            edit(action="review", user_id=["42"], batch_review="unfollow")
+            queue_change.assert_not_called()
+            start_worker.assert_not_called()
+            http_request.assert_not_called()
+            chrome.assert_not_called()
+        account = self.project.following.accounts_and_groups()[0]["42"]
+        self.assertTrue(account["listed"])
+        self.assertEqual(account["review"], "unfollow")
 
         html = self.client.get("/following?q=教程&review=unfollow").get_data(as_text=True)
         self.assertIn("有收藏的博主", html)
