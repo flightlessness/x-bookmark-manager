@@ -4,9 +4,15 @@
 
 用浏览器搜索、分类和备份自己的 X 收藏。每个人在自己的电脑上运行一份，数据库留在解压目录。这个版本仍在测试。
 
-**[下载本地版 ZIP](https://raw.githubusercontent.com/flightlessness/x-bookmark-manager/2eca1c30b1e41af8dadad59887d1f8ed9b800835/downloads/x-bookmark-manager-preview.zip)** · [SHA-256 校验文件](https://raw.githubusercontent.com/flightlessness/x-bookmark-manager/2eca1c30b1e41af8dadad59887d1f8ed9b800835/downloads/x-bookmark-manager-preview.zip.sha256) · [详细使用指南](GUIDE.md) · [版本记录](CHANGELOG.md) · [反馈问题](https://github.com/flightlessness/x-bookmark-manager/issues)
+**[下载本地版 ZIP](https://raw.githubusercontent.com/flightlessness/x-bookmark-manager/2eca1c30b1e41af8dadad59887d1f8ed9b800835/downloads/x-bookmark-manager-preview.zip)** · [SHA-256 校验文件](https://raw.githubusercontent.com/flightlessness/x-bookmark-manager/2eca1c30b1e41af8dadad59887d1f8ed9b800835/downloads/x-bookmark-manager-preview.zip.sha256) · [详细使用指南](GUIDE.md) · [反馈问题](https://github.com/flightlessness/x-bookmark-manager/issues)
 
 支持批量导入、按作者和分类筛选、增量同步、全量核对、回收站和关注分组。优先在 macOS 上测试。请勿在公开反馈中上传数据库、登录信息或完整诊断报告。
+
+## 选哪个版本
+
+- **第一次使用**，下载上方 ZIP 并完整解压。包内有启动器、中英文说明和许可证。启动器和网页界面目前为中文，无需 Git。
+- **想看最新改动**，查看 [更新记录](CHANGELOG.md)或克隆本仓库的 `main` 分支。源码和说明可以先于下载包更新。已解压的程序不会自动升级，换版本前请先[备份数据](#数据去向与备份)。
+- **查找历史版本**，[v0.1.0-preview.1](https://github.com/flightlessness/x-bookmark-manager/releases/tag/v0.1.0-preview.1) 保留了最初的预发布包。上方校验文件只对应上方 ZIP。
 
 ## 第一次打开
 
@@ -55,7 +61,7 @@
 
 [使用指南](GUIDE.md)包含增量同步、全量核对、回收站、关注分组、X List 和手机访问。部分界面沿用 Mac 字样。命令行可用 `python3 start.py --local` 或 `python3 start.py --chrome` 直接进入对应模式。
 
-开发者可运行 `python3 start.py --setup` 只安装依赖和创建配置，然后用 `.venv/bin/python -m unittest discover -s tests -v` 做本地回归测试。Windows 将解释器路径换为 `.venv\Scripts\python.exe`。测试使用临时数据库和模拟响应。
+开发者可先看[维护指南](AGENTS.md)和[后续计划](ROADMAP.md)。运行 `python3 start.py --setup` 只安装依赖和创建配置，然后用 `.venv/bin/python -m unittest discover -s tests -v` 做本地回归测试。Windows 将解释器路径换为 `.venv\Scripts\python.exe`。测试使用临时数据库和模拟响应。
 
 ## 许可证
 

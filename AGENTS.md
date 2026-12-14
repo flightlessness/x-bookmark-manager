@@ -2,29 +2,22 @@
 
 这个项目把 X 帖子链接整理成一个本地收藏库。主流程是把 Notes 里的链接导入 SQLite，用 FxTwitter 补全帖子信息，再在网页里浏览、搜索和整理。取消 X 收藏通过已登录的 Chrome 单条执行。远端分页由独立脚本运行，网页可以预览报告并导入新增收藏。
 
-## 启动和运行环境
+## 启动和验证
 
-- 安装依赖、创建 `.env` 和迁移数据库的步骤见 [README.md](README.md)。日常在仓库根目录激活 `.venv`，运行 `python -m flask --app app run --host 127.0.0.1 --port 8765`，然后打开 `http://127.0.0.1:8765`。
+使用 [README](README.md) 中的启动器。安装 Python 3.11 或更新版本后，在干净的源码目录运行以下命令。
+
+```sh
+python3 start.py --setup
+.venv/bin/python -m unittest discover -s tests -v
+```
+
+Windows 首行用 `py -3` 代替 `python3`，第二行用 `.venv\Scripts\python.exe` 作为解释器。模式 1 可验证链接去重、搜索和分类。模式 2 使用专用 Chrome，测试优先模拟 X 的成功、失败及响应丢失。真实写入只用指定测试帖。
+
 - [requirements.txt](requirements.txt) 固定 Flask、Playwright、python-dotenv 和 requests 的版本，开发依赖记录来自 Python 3.15。SQLite 使用 Python 标准库。
 - [配置示例](.env.example) 中的 `FLASK_SECRET_KEY` 是启动所需的密钥，也用于 Flask 会话。X OAuth 的客户端 ID、回调地址及 Chrome 调试地址按需配置。设置 `X_BOOKMARK_LAN_PASSWORD` 后，桌面启动器和 `python app.py` 使用 `app.LISTEN_HOST` 启用手机访问。`lan_access.py` 对非本机请求检查同一 Wi-Fi 网段、当前 Wi-Fi 地址及写请求来源。局域网密码验证默认开启，Mac 本机首页可以切换，状态保存在 SQLite，并保留配置中的密码。
 - `app.py` 在导入时创建 Flask 应用并调用 `database.init_db()`，初始化收藏和回收站表。测试可以先导入 `database.py` 并设置临时 `DB_PATH`，再导入应用。
 
 ## 模块和调用关系
-
-```mermaid
-flowchart LR
-    UI["浏览器中的首页和回收站"] --> APP["app.py · Flask 路由、模板、任务"]
-    APP --> DB["database.py · SQLite 读写"]
-    DB --> DATA[("bookmarks.db")]
-    APP --> FX["FxTwitter · 补全帖子信息"]
-    APP --> OAuth["X OAuth · 可选授权"]
-    OAuth --> TOKENS["tokens.json"]
-    APP --> CTRL["chrome_control.py · 单条取消收藏"]
-    CTRL --> CHROME["已登录的 Chrome · CDP"]
-    CAPTURE["独立采集与诊断脚本"] --> CHROME
-    CAPTURE --> REPORT["本地 ID 清单或诊断报告"]
-    REPORT -->|"上传诊断报告"| APP
-```
 
 | 文件 | 用途 |
 | --- | --- |
@@ -37,12 +30,9 @@ flowchart LR
 | [桌面启动器](scripts/desktop/launcher.py) | 启动和关闭本地 Flask 及专用 Chrome，按需打开 X 登录页或启动只读采集。 |
 | [bookmark_media.py](bookmark_media.py) | 将补全时取得的 X CDN 封面和头像保存到本机，首页和回收站优先使用本地图片。 |
 | [lan_access.py](lan_access.py) | 检查手机同 Wi-Fi 访问、身份验证和写请求来源。 |
-| [bookmark_sync.py](scripts/legacy/bookmark_sync.py) | 较早的采集脚本。滚动 X 收藏页，递归提取和去重 Tweet ID，并在当前目录写入 `x_bookmark_ids.json`。 |
+| [start.py](start.py) | 公开版入口。准备运行环境和本机配置，选择本地模式或专用 Chrome。 |
+| [following.py](following.py)、[x_list_sync.py](x_list_sync.py) | 本地关注分组与单独授权的 X List 同步。 |
 | [bookmark_sync_diagnostic.py](scripts/diagnostics/bookmark_sync_diagnostic.py) | 按请求和响应游标验证收藏分页。跳转到 History 时合并分页链和 Bookmarks 标签中实际显示的帖子。 |
-| [bookmark_sync_probe2.py](scripts/legacy/bookmark_sync_probe2.py) | 检查初始响应中的分页相关字段。 |
-| [bookmark_sync_probe3.py](scripts/legacy/bookmark_sync_probe3.py) | 检查时间线指令、条目结构和响应对象。 |
-| [bookmark_sync_probe4.py](scripts/legacy/bookmark_sync_probe4.py) | 滚动数次，比较各页顶层帖子 ID 和上下游标。 |
-| [bookmark_sync_probe5.py](scripts/legacy/bookmark_sync_probe5.py) | 对照请求分页参数、响应游标和指令类型。 |
 | [.gitignore](.gitignore) | 排除本地密钥、数据库、备份、收藏导出、诊断报告和生成文件。 |
 
 ## 功能如何运行
@@ -89,7 +79,7 @@ flowchart LR
 
 ## 修改和验证
 
-路线图、更新记录等小型文档直接在 GitHub 仓库更新。
+维护公开 `main` 时保留 [README](README.md) 和 [English](README.en.md) 的互链、许可证、下载地址及对应校验文件。只改说明时保留现有下载包和版本号。计划见 [ROADMAP](ROADMAP.md)，已发布的变化见 [CHANGELOG](CHANGELOG.md)。反馈问题时只提供脱敏的复现步骤和错误信息。
 
 | 想改什么 | 从哪里开始 | 验证重点 |
 | --- | --- | --- |

@@ -6,7 +6,13 @@ Save X posts to a searchable library on your computer. Import links from notes, 
 
 The launcher and web interface are in Chinese. This guide pairs the labels you’ll see with instructions in English.
 
-**[Download ZIP](https://raw.githubusercontent.com/flightlessness/x-bookmark-manager/2eca1c30b1e41af8dadad59887d1f8ed9b800835/downloads/x-bookmark-manager-preview.zip)** · [SHA-256 checksum](https://raw.githubusercontent.com/flightlessness/x-bookmark-manager/2eca1c30b1e41af8dadad59887d1f8ed9b800835/downloads/x-bookmark-manager-preview.zip.sha256) · [Release notes](https://github.com/flightlessness/x-bookmark-manager/releases/tag/v0.1.0-preview.1) · [Report an issue](https://github.com/flightlessness/x-bookmark-manager/issues)
+**[Download ZIP](https://raw.githubusercontent.com/flightlessness/x-bookmark-manager/2eca1c30b1e41af8dadad59887d1f8ed9b800835/downloads/x-bookmark-manager-preview.zip)** · [SHA-256 checksum](https://raw.githubusercontent.com/flightlessness/x-bookmark-manager/2eca1c30b1e41af8dadad59887d1f8ed9b800835/downloads/x-bookmark-manager-preview.zip.sha256) · [Report an issue](https://github.com/flightlessness/x-bookmark-manager/issues)
+
+## Which version should I use?
+
+- **For everyday use**, download the ZIP above. It includes the launcher, Chinese and English instructions, and the license. You can use it without Git.
+- **For the latest changes**, see the [changelog](CHANGELOG.md) or clone `main`. Code and documentation may change between downloads. The app does not update automatically. [Back up your data](#privacy-and-backups) before upgrading.
+- **For the original preview**, see [v0.1.0-preview.1](https://github.com/flightlessness/x-bookmark-manager/releases/tag/v0.1.0-preview.1). The checksum above applies only to the ZIP linked at the top of this page.
 
 ## Get started
 
@@ -65,7 +71,7 @@ Use `python3 start.py --local` or `python3 start.py --chrome` to skip the mode p
 
 Run the regression tests with `.venv/bin/python -m unittest discover -s tests -v`. On Windows, use `.venv\Scripts\python.exe` as the interpreter. The tests use temporary databases and simulated responses.
 
-For more on following groups, X Lists, and phone access, see the [detailed guide in Chinese](GUIDE.md).
+The [user guide](GUIDE.md), [maintenance guide](AGENTS.md), and [roadmap](ROADMAP.md) are available in Chinese.
 
 ## License
 
