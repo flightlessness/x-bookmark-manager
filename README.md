@@ -2,7 +2,7 @@
 
 用浏览器搜索、分类和备份自己的 X 收藏。每个人在自己的电脑上运行一份，数据库留在解压目录。这个版本仍在测试，尚未选定开源许可证。
 
-**[下载当前版 ZIP](https://github.com/flightlessness/x-bookmark-manager/archive/refs/heads/main.zip)** · [详细使用指南](GUIDE.md) · [版本记录](CHANGELOG.md) · [反馈问题](https://github.com/flightlessness/x-bookmark-manager/issues)
+**[下载本地版 ZIP · v0.1.0-preview.1](https://raw.githubusercontent.com/flightlessness/x-bookmark-manager/efa2031b4fc2e36ee7f5199e4f313a24a03b7a8d/downloads/x-bookmark-manager-preview.zip)** · [SHA-256 校验文件](https://raw.githubusercontent.com/flightlessness/x-bookmark-manager/efa2031b4fc2e36ee7f5199e4f313a24a03b7a8d/downloads/x-bookmark-manager-preview.zip.sha256) · [详细使用指南](GUIDE.md) · [版本记录](CHANGELOG.md) · [反馈问题](https://github.com/flightlessness/x-bookmark-manager/issues)
 
 支持批量导入、按作者和分类筛选、增量同步、全量核对、回收站和关注分组。优先在 macOS 上测试。请勿在公开反馈中上传数据库、登录信息或完整诊断报告。
 
