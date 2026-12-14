@@ -2,13 +2,11 @@
 
 **简体中文** · [English](README.en.md)
 
-用浏览器搜索、分类和备份自己的 X 收藏。每个人在自己的电脑上运行一份，数据库留在解压目录。这个版本仍在测试，尚未选定开源许可证。
+用浏览器搜索、分类和备份自己的 X 收藏。每个人在自己的电脑上运行一份，数据库留在解压目录。这个版本仍在测试。
 
-**[下载本地版 ZIP · v0.1.0-preview.1](https://raw.githubusercontent.com/flightlessness/x-bookmark-manager/efa2031b4fc2e36ee7f5199e4f313a24a03b7a8d/downloads/x-bookmark-manager-preview.zip)** · [SHA-256 校验文件](https://raw.githubusercontent.com/flightlessness/x-bookmark-manager/efa2031b4fc2e36ee7f5199e4f313a24a03b7a8d/downloads/x-bookmark-manager-preview.zip.sha256) · [详细使用指南](GUIDE.md) · [版本记录](CHANGELOG.md) · [反馈问题](https://github.com/flightlessness/x-bookmark-manager/issues)
+**[下载本地版 ZIP](https://raw.githubusercontent.com/flightlessness/x-bookmark-manager/2eca1c30b1e41af8dadad59887d1f8ed9b800835/downloads/x-bookmark-manager-preview.zip)** · [SHA-256 校验文件](https://raw.githubusercontent.com/flightlessness/x-bookmark-manager/2eca1c30b1e41af8dadad59887d1f8ed9b800835/downloads/x-bookmark-manager-preview.zip.sha256) · [详细使用指南](GUIDE.md) · [版本记录](CHANGELOG.md) · [反馈问题](https://github.com/flightlessness/x-bookmark-manager/issues)
 
 支持批量导入、按作者和分类筛选、增量同步、全量核对、回收站和关注分组。优先在 macOS 上测试。请勿在公开反馈中上传数据库、登录信息或完整诊断报告。
-
-预览版 ZIP 随附中文说明。需要离线阅读中英文说明时，可[下载含双语 README 的主分支源码](https://github.com/flightlessness/x-bookmark-manager/archive/refs/heads/main.zip)。
 
 ## 第一次打开
 
@@ -58,3 +56,9 @@
 [使用指南](GUIDE.md)包含增量同步、全量核对、回收站、关注分组、X List 和手机访问。部分界面沿用 Mac 字样。命令行可用 `python3 start.py --local` 或 `python3 start.py --chrome` 直接进入对应模式。
 
 开发者可运行 `python3 start.py --setup` 只安装依赖和创建配置，然后用 `.venv/bin/python -m unittest discover -s tests -v` 做本地回归测试。Windows 将解释器路径换为 `.venv\Scripts\python.exe`。测试使用临时数据库和模拟响应。
+
+## 许可证
+
+Copyright © 2026 flightlessness
+
+本项目的公开版采用 [GNU 通用公共许可证第 3 版](LICENSE)（`GPL-3.0-only`），不提供任何担保。

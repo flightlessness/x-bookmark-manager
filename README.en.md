@@ -4,11 +4,9 @@
 
 Save X posts to a searchable library on your computer. Import links from notes, filter by author or category, and keep local copies of post text and images. You can start without signing in to X.
 
-The launcher and web interface are in Chinese. This guide pairs the labels you’ll see with instructions in English. This preview has no open-source license yet.
+The launcher and web interface are in Chinese. This guide pairs the labels you’ll see with instructions in English.
 
-**[Download ZIP · v0.1.0-preview.1](https://raw.githubusercontent.com/flightlessness/x-bookmark-manager/efa2031b4fc2e36ee7f5199e4f313a24a03b7a8d/downloads/x-bookmark-manager-preview.zip)** · [SHA-256 checksum](https://raw.githubusercontent.com/flightlessness/x-bookmark-manager/efa2031b4fc2e36ee7f5199e4f313a24a03b7a8d/downloads/x-bookmark-manager-preview.zip.sha256) · [Release notes](https://github.com/flightlessness/x-bookmark-manager/releases/tag/v0.1.0-preview.1) · [Report an issue](https://github.com/flightlessness/x-bookmark-manager/issues)
-
-The original preview ZIP contains Chinese documentation. Keep this page open during setup or [download the current source with both READMEs](https://github.com/flightlessness/x-bookmark-manager/archive/refs/heads/main.zip).
+**[Download ZIP](https://raw.githubusercontent.com/flightlessness/x-bookmark-manager/2eca1c30b1e41af8dadad59887d1f8ed9b800835/downloads/x-bookmark-manager-preview.zip)** · [SHA-256 checksum](https://raw.githubusercontent.com/flightlessness/x-bookmark-manager/2eca1c30b1e41af8dadad59887d1f8ed9b800835/downloads/x-bookmark-manager-preview.zip.sha256) · [Release notes](https://github.com/flightlessness/x-bookmark-manager/releases/tag/v0.1.0-preview.1) · [Report an issue](https://github.com/flightlessness/x-bookmark-manager/issues)
 
 ## Get started
 
@@ -68,3 +66,9 @@ Use `python3 start.py --local` or `python3 start.py --chrome` to skip the mode p
 Run the regression tests with `.venv/bin/python -m unittest discover -s tests -v`. On Windows, use `.venv\Scripts\python.exe` as the interpreter. The tests use temporary databases and simulated responses.
 
 For more on following groups, X Lists, and phone access, see the [detailed guide in Chinese](GUIDE.md).
+
+## License
+
+Copyright © 2026 flightlessness
+
+The public edition is licensed under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`). It comes without warranty.
