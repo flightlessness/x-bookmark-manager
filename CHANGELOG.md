@@ -1,5 +1,10 @@
 # X 收藏管理器更新记录
 
+## 2026-12-23 · [v0.1.0](https://github.com/flightlessness/x-bookmark-manager/releases/tag/v0.1.0)
+
+- 首个正式版沿用已公开的程序代码，提供本地整理和专用 Chrome 同步两种模式。
+- 在 GitHub Releases 提供 ZIP 和 SHA-256 校验文件。包含中英文指南和 GPL-3.0-only 许可证，运行需要 Python 3.11 或更新版本。
+
 ## 2026-12-14 · 使用说明
 
 - 中英文首页补充下载包、最新源码和历史预发布包的区别。更新启动模式、备份提示和测试步骤。此次仅修改文档，版本和下载包保持不变。

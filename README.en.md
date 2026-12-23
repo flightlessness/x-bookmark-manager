@@ -1,4 +1,4 @@
-# X Bookmark Manager · Local preview
+# X Bookmark Manager · v0.1.0
 
 [Overview](README.md) · [简体中文](README.zh-CN.md) · **English guide**
 
@@ -6,7 +6,7 @@ Save X posts to a searchable library on your computer. Import links from notes, 
 
 The launcher and web interface are in Chinese. This guide pairs the labels you’ll see with instructions in English.
 
-**[Download ZIP](https://raw.githubusercontent.com/flightlessness/x-bookmark-manager/2eca1c30b1e41af8dadad59887d1f8ed9b800835/downloads/x-bookmark-manager-preview.zip)** · [SHA-256 checksum](https://raw.githubusercontent.com/flightlessness/x-bookmark-manager/2eca1c30b1e41af8dadad59887d1f8ed9b800835/downloads/x-bookmark-manager-preview.zip.sha256) · [Report an issue](https://github.com/flightlessness/x-bookmark-manager/issues)
+**[Download v0.1.0 ZIP](https://github.com/flightlessness/x-bookmark-manager/releases/download/v0.1.0/X-Bookmark-Manager-v0.1.0.zip)** · [SHA-256 checksum](https://github.com/flightlessness/x-bookmark-manager/releases/download/v0.1.0/X-Bookmark-Manager-v0.1.0.zip.sha256) · [Report an issue](https://github.com/flightlessness/x-bookmark-manager/issues)
 
 ## Which version should I use?
 

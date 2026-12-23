@@ -1,4 +1,4 @@
-# X 收藏管理器 · 本地预览版
+# X 收藏管理器 · v0.1.0
 
 **简体中文** · [English](README.md) · [英文操作指南](README.en.md)
 
@@ -6,7 +6,7 @@
 
 用浏览器搜索、分类和备份自己的 X 收藏。每个人在自己的电脑上运行一份，数据库留在解压目录。这个版本仍在测试。
 
-**[下载本地版 ZIP](https://raw.githubusercontent.com/flightlessness/x-bookmark-manager/2eca1c30b1e41af8dadad59887d1f8ed9b800835/downloads/x-bookmark-manager-preview.zip)** · [SHA-256 校验文件](https://raw.githubusercontent.com/flightlessness/x-bookmark-manager/2eca1c30b1e41af8dadad59887d1f8ed9b800835/downloads/x-bookmark-manager-preview.zip.sha256) · [详细使用指南](GUIDE.md) · [反馈问题](https://github.com/flightlessness/x-bookmark-manager/issues)
+**[下载 v0.1.0 ZIP](https://github.com/flightlessness/x-bookmark-manager/releases/download/v0.1.0/X-Bookmark-Manager-v0.1.0.zip)** · [SHA-256 校验文件](https://github.com/flightlessness/x-bookmark-manager/releases/download/v0.1.0/X-Bookmark-Manager-v0.1.0.zip.sha256) · [详细使用指南](GUIDE.md) · [反馈问题](https://github.com/flightlessness/x-bookmark-manager/issues)
 
 **先试用**　按回车进入本地模式，粘贴一条链接，再导入一次即可验证自动去重。要同步个人收藏，再选择专用 Chrome 模式。
 

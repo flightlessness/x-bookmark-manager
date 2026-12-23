@@ -6,7 +6,7 @@
 
 Turn links from X and Twitter into a searchable library on your computer. Paste links from notes, find a post by author or keyword, and group related posts into categories.
 
-**[Download ZIP](https://raw.githubusercontent.com/flightlessness/x-bookmark-manager/2eca1c30b1e41af8dadad59887d1f8ed9b800835/downloads/x-bookmark-manager-preview.zip)** · [SHA-256 checksum](https://raw.githubusercontent.com/flightlessness/x-bookmark-manager/2eca1c30b1e41af8dadad59887d1f8ed9b800835/downloads/x-bookmark-manager-preview.zip.sha256) · [Report an issue](https://github.com/flightlessness/x-bookmark-manager/issues)
+**[Download v0.1.0 ZIP](https://github.com/flightlessness/x-bookmark-manager/releases/download/v0.1.0/X-Bookmark-Manager-v0.1.0.zip)** · [SHA-256 checksum](https://github.com/flightlessness/x-bookmark-manager/releases/download/v0.1.0/X-Bookmark-Manager-v0.1.0.zip.sha256) · [Report an issue](https://github.com/flightlessness/x-bookmark-manager/issues)
 
 **Current download** · Python 3.11+ · Tested on macOS · Chinese interface with an [English walkthrough](README.en.md). Windows and Linux launchers are available for testing.
 
