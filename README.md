@@ -6,15 +6,21 @@
 
 Turn links from X and Twitter into a searchable library on your computer. Paste links from notes, find a post by author or keyword, and group related posts into categories.
 
-**[Download v0.1.0 ZIP](https://github.com/flightlessness/x-bookmark-manager/releases/download/v0.1.0/X-Bookmark-Manager-v0.1.0.zip)** · [SHA-256 checksum](https://github.com/flightlessness/x-bookmark-manager/releases/download/v0.1.0/X-Bookmark-Manager-v0.1.0.zip.sha256) · [Report an issue](https://github.com/flightlessness/x-bookmark-manager/issues)
+**[Download for Mac](https://github.com/flightlessness/x-bookmark-manager/releases/download/v0.2.0/X-Bookmark-Manager-0.2.0-mac-arm64.dmg)** · [SHA-256](https://github.com/flightlessness/x-bookmark-manager/releases/download/v0.2.0/X-Bookmark-Manager-0.2.0-mac-arm64.dmg.sha256) · [Python ZIP](https://github.com/flightlessness/x-bookmark-manager/releases/download/v0.2.0/X-Bookmark-Manager-0.2.0-python.zip) · [ZIP checksum](https://github.com/flightlessness/x-bookmark-manager/releases/download/v0.2.0/X-Bookmark-Manager-0.2.0-python.zip.sha256) · [All downloads](https://github.com/flightlessness/x-bookmark-manager/releases/tag/v0.2.0)
 
-**Current download** · Python 3.11+ · Tested on macOS · Chinese interface with an [English walkthrough](README.en.md). Windows and Linux launchers are available for testing.
+## Mac app
 
-## Try it without signing in
+For Apple silicon running macOS 26. Python is included. Choose English or 简体中文 in the launcher.
 
-1. Install [Python](https://www.python.org/downloads/), unpack the ZIP in a private folder and launch the app. On macOS, double-click `Start.command`. On Windows, use `Start.bat`. On Linux, run `python3 start.py` in that folder.
-2. Keep the terminal open. The first launch downloads dependencies. Press **Enter** for local mode.
-3. In the browser, click **粘贴帖子链接** (Paste post links), paste a post URL and click **导入收藏到本地** (Import locally). Try the same URL again to see duplicate detection in action.
+1. Open the DMG, drag **X Bookmark Manager** into Applications and start it. This build is ad hoc signed and has not been notarized by Apple. If macOS cannot verify the developer, check the source and checksum first. See [Apple’s instructions](https://support.apple.com/102445). Stop if macOS reports damage or malware.
+2. Choose **Run self-test**, then **Open local library**. Try **Paste post links** → **Import locally** without signing in. The app menu also offers a temporary library that clears on close.
+3. To sync with X, install Google Chrome, choose **Switch mode** → **Use dedicated Chrome** and sign in there. Back up your library before making changes.
+
+Use **Show data folder** to find your Mac library. The app starts separately from the Python edition and earlier previews. To migrate, quit both copies, back up the destination, and copy only `bookmarks.db` and `bookmark_media/`. Keep your old folder until you check your data. Sign in again instead of moving browser sessions.
+
+## Python edition
+
+Use the Python ZIP with Python 3.11+ on macOS, Windows or Linux. Extract it into a private folder and run `Start.command`, `Start.bat` or `python3 start.py` respectively. The first launch needs internet access. Windows and Linux have not been tested on physical devices. [Setup and backup guide](README.en.md)
 
 ## Choose how to use it
 
@@ -29,6 +35,6 @@ Turn links from X and Twitter into a searchable library on your computer. Paste 
 
 ## Keep your library
 
-Close the manager before backing up `bookmarks.db` and `bookmark_media/`. The ZIP stores your data in the extracted folder. Keep it when upgrading. Never attach your working folder, browser session or database to an issue.
+Close the manager before backing up `bookmarks.db` and `bookmark_media/`. The Python ZIP stores your data in the extracted folder. Keep it when upgrading. Never attach your working folder, browser session or database to an issue.
 
-[Backup and troubleshooting](README.en.md#privacy-and-backups) · [中文使用指南](GUIDE.md) · [Roadmap](ROADMAP.md) · [Contributor notes](AGENTS.md) · [GPL-3.0-only](LICENSE)
+[Backup and troubleshooting](README.en.md#privacy-and-backups) · [中文使用指南](GUIDE.md) · [Report an issue](https://github.com/flightlessness/x-bookmark-manager/issues) · [Roadmap](ROADMAP.md) · [Contributor notes](AGENTS.md) · [GPL-3.0-only](LICENSE)

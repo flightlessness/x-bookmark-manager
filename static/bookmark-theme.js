@@ -1,3 +1,7 @@
+function uiText(chinese, english) {
+    return document.documentElement.lang === "en" ? english : chinese;
+}
+
 (() => {
     const key = "x-bookmark-theme";
     const root = document.documentElement;

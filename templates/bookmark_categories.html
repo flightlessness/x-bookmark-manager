@@ -1,7 +1,7 @@
 {% from 'list_order.html' import order_button, order_field -%}
 
 {% macro category_options(categories, current=0) -%}
-    <option value="uncategorized"{% if current is none %} selected{% endif %}>未分类</option>
+    <option value="uncategorized"{% if current is none %} selected{% endif %}>{{ tr('未分类') }}</option>
     {% for folder in categories %}
     <option value="{{ folder.id }}"{% if current == folder.id %} selected{% endif %}>{{ folder.name }}</option>
     {% endfor %}
@@ -16,10 +16,10 @@
 
 {% macro category_navigation() -%}
 {% set author = selected_author.key if selected_author else none %}
-<nav class="category-tabs" aria-label="收藏分类">
-    <a href="{{ url_for('index', q=query or none, author=author, order=order, _anchor='my-bookmarks') }}"{% if not selected_category %} aria-current="page"{% endif %}>全部</a>
+<nav class="category-tabs" aria-label="{{ tr('收藏分类') }}">
+    <a href="{{ url_for('index', q=query or none, author=author, order=order, _anchor='my-bookmarks') }}"{% if not selected_category %} aria-current="page"{% endif %}>{{ tr('全部') }}</a>
     <a href="{{ url_for('index', q=query or none, author=author, category='uncategorized', order=order, _anchor='my-bookmarks') }}"{% if selected_category == 'uncategorized' %} aria-current="page"{% endif %}>
-        未分类 <span data-category-count="uncategorized">{{ category_counts[none] }}</span>
+        {{ tr('未分类') }} <span data-category-count="uncategorized">{{ category_counts[none] }}</span>
     </a>
     {% for folder in categories %}
     <a href="{{ url_for('index', q=query or none, author=author, category=folder.id, order=order, _anchor='my-bookmarks') }}"{% if selected_category == folder.id|string %} aria-current="page"{% endif %}>
@@ -28,12 +28,12 @@
     {% endfor %}
 </nav>
 <details class="category-manager"{% if manage_categories %} open{% endif %}>
-    <summary>管理分类</summary>
+    <summary>{{ tr('管理分类') }}</summary>
     <form class="category-form" action="{{ url_for('manage_bookmark_categories') }}" method="post">
         {{ category_view_fields() }}
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <input type="text" name="name" aria-label="新分类名称" placeholder="新分类名称" maxlength="80" required>
-        <button type="submit" name="action" value="create">新建分类</button>
+        <input type="text" name="name" aria-label="{{ tr('新分类名称') }}" placeholder="{{ tr('新分类名称') }}" maxlength="80" required>
+        <button type="submit" name="action" value="create">{{ tr('新建分类') }}</button>
     </form>
     {{ order_button('managed-categories') }}
     <div id="managed-categories">
@@ -42,10 +42,10 @@
         {{ category_view_fields() }}
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <input type="hidden" name="category_id" value="{{ folder.id }}">
-        <input type="text" name="name" aria-label="{{ folder.name }}的分类名称" value="{{ folder.name }}" maxlength="80" required>
-        <button class="secondary" type="submit" name="action" value="rename">改名</button>
+        <input type="text" name="name" aria-label="{{ folder.name }}{{ tr('的分类名称') }}" value="{{ folder.name }}" maxlength="80" required>
+        <button class="secondary" type="submit" name="action" value="rename">{{ tr('改名') }}</button>
         <button class="secondary" type="submit" name="action" value="delete" formnovalidate disabled
-                data-confirm="删除此分类？其中的收藏会移到「未分类」。">删除分类</button>
+                data-confirm="{{ tr('删除此分类？其中的收藏会移到「未分类」。') }}">{{ tr('删除分类') }}</button>
     </form>
     {% endfor %}
     </div>

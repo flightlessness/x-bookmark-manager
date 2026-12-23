@@ -8,6 +8,8 @@ from urllib.parse import urlsplit
 
 from flask import Response, request
 
+from ui_language import tr
+
 
 LAN_USERNAME = "xbookmarks"
 
@@ -69,16 +71,16 @@ def install_lan_access(app, password, password_required):
             host = urlsplit(request.host_url).hostname
             client = ip_address(request.remote_addr or "")
         except ValueError:
-            return Response("无效的访问地址。", 400)
+            return Response(tr("无效的访问地址。"), 400)
 
         if client.is_loopback:
             if host in {"localhost", "127.0.0.1", "::1"}:
                 return None
-            return Response("请使用管理器的本机地址。", 403)
+            return Response(tr("请使用管理器的本机地址。"), 403)
 
         interface = current_wifi() if password else None
         if not interface or host != str(interface.ip) or client not in interface.network:
-            return Response("请通过 Mac 当前的 Wi-Fi 地址从同一局域网访问。", 403)
+            return Response(tr("请通过 Mac 当前的 Wi-Fi 地址从同一局域网访问。"), 403)
 
         if password_required():
             auth = request.authorization
@@ -88,7 +90,7 @@ def install_lan_access(app, password, password_required):
                 or not secrets.compare_digest((auth.password or "").encode(), password.encode())
             ):
                 return Response(
-                    "请使用 Mac 管理器首页里的手机访问账号和密码。", 401,
+                    tr("请使用 Mac 管理器首页里的手机访问账号和密码。"), 401,
                     headers={"WWW-Authenticate": 'Basic realm="X Bookmark Manager", charset="UTF-8"'},
                 )
 
@@ -101,7 +103,7 @@ def install_lan_access(app, password, password_required):
                 except ValueError:
                     origin = None
             if origin != request.host_url.rstrip("/"):
-                return Response("请从手机上的管理器页面提交操作。", 403)
+                return Response(tr("请从手机上的管理器页面提交操作。"), 403)
         return None
 
     @app.after_request

@@ -1,11 +1,11 @@
 {% from 'following_form_fields.html' import keep_filters with context -%}
 {% from 'list_order.html' import order_field, order_link -%}
 <!doctype html>
-<html lang="zh-CN">
+<html lang="{{ 'en' if ui_language() == 'en' else 'zh-CN' }}">
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>我的关注 · X 收藏管理器</title>
+    <title>{{ tr('我的关注 · X 收藏管理器') }}</title>
     <link rel="stylesheet" href="{{ url_for('static', filename='following.css') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='bookmark-dialog.css') }}">
     {% include 'bookmark_theme_head.html' %}
@@ -14,45 +14,45 @@
 {% include 'bookmark_theme_control.html' %}
 <main>
     <header class="page-header">
-        <a href="{{ url_for('index') }}">← 首页</a>
-        <h1>我的关注</h1>
-        <p class="muted">已记录 {{ listed }} 个关注账号</p>
+        <a href="{{ url_for('index') }}">{{ tr('← 首页') }}</a>
+        <h1>{{ tr('我的关注') }}</h1>
+        <p class="muted">{{ tr('已记录') }} {{ listed }} {{ tr('个关注账号') }}</p>
     </header>
 
-    {% if message %}<p class="notice" role="status">{{ message }}</p>{% endif %}
+    {% if message %}<p class="notice" role="status">{{ tr(message) }}</p>{% endif %}
     <section class="panel">
         <details{% if not latest or preview %} open{% endif %}>
-            <summary>导入关注清单</summary>
-            <p>解压 <a href="https://help.x.com/en/managing-your-account/how-to-download-your-x-archive" target="_blank" rel="noopener noreferrer">X 数据归档</a>后，选择 <code>data/following.js</code> 和同一归档中的关注分卷。也支持包含 <code>account_id</code> 或 <code>user_id</code> 的 CSV，可附带 <code>username</code>、<code>display_name</code> 和 <code>bio</code>。</p>
+            <summary>{{ tr('导入关注清单') }}</summary>
+            <p>{{ tr('解压') }} <a href="https://help.x.com/en/managing-your-account/how-to-download-your-x-archive" target="_blank" rel="noopener noreferrer">{{ tr('X 数据归档') }}</a>{{ tr('后，选择') }} <code>data/following.js</code> {{ tr('和同一归档中的关注分卷。也支持包含') }} <code>account_id</code> {{ tr('或') }} <code>user_id</code> {{ tr('的 CSV，可附带') }} <code>username</code>、<code>display_name</code> {{ tr('和') }} <code>bio</code>。</p>
             <form class="controls" action="{{ url_for('following_preview') }}" method="post" enctype="multipart/form-data">
                 {{ order_field(filters.get('order')) }}
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                <input type="file" name="following_file" aria-label="关注归档或 CSV" accept=".js,.csv,application/javascript,text/csv" multiple required>
-                <button type="submit">预览导入</button>
+                <input type="file" name="following_file" aria-label="{{ tr('关注归档或 CSV') }}" accept=".js,.csv,application/javascript,text/csv" multiple required>
+                <button type="submit">{{ tr('预览导入') }}</button>
             </form>
 
             {% if preview %}
             <div class="notice">
-                <h2>导入预览</h2>
-                <p>读到 {{ preview.total }} 个账号，新增 {{ preview.counts.added }} 个，已有 {{ preview.total - preview.counts.added }} 个，文件内重复 {{ preview.duplicates }} 条。{% if preview.counts.renamed %}发现 {{ preview.counts.renamed }} 个账号改名。{% endif %}</p>
+                <h2>{{ tr('导入预览') }}</h2>
+                <p>{{ tr('读到') }} {{ preview.total }} {{ tr('个账号，新增') }} {{ preview.counts.added }} {{ tr('个，已有') }} {{ preview.total - preview.counts.added }} {{ tr('个，文件内重复') }} {{ preview.duplicates }} {{ tr('条。') }}{% if preview.counts.renamed %}{{ tr('发现') }} {{ preview.counts.renamed }} {{ tr('个账号改名。') }}{% endif %}</p>
                 <form action="{{ url_for('following_import') }}" method="post" class="import-confirm">
                     {{ order_field(filters.get('order')) }}
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                     <input type="hidden" name="token" value="{{ preview.token }}">
-                    <p>这个文件将覆盖「当前关注」。{{ preview.counts.missing }} 个账号将移出当前清单，{{ preview.counts.returned }} 个账号会回到清单，原有备注和分组会保留。</p>
-                    <p class="muted">请确认这是同一 X 账号最新且完整的 Following 名单。</p>
-                    <button type="submit">确认覆盖当前关注</button>
-                    <a href="{{ url_for('following_home', order=filters.get('order')) }}">取消</a>
+                    <p>{{ tr('这个文件将覆盖「当前关注」。') }}{{ preview.counts.missing }} {{ tr('个账号将移出当前清单，') }}{{ preview.counts.returned }} {{ tr('个账号会回到清单，原有备注和分组会保留。') }}</p>
+                    <p class="muted">{{ tr('请确认这是同一 X 账号最新且完整的 Following 名单。') }}</p>
+                    <button type="submit">{{ tr('确认覆盖当前关注') }}</button>
+                    <a href="{{ url_for('following_home', order=filters.get('order')) }}">{{ tr('取消') }}</a>
                 </form>
             </div>
             {% endif %}
         </details>
         {% if latest %}
-        <p class="muted">最近导入 <time datetime="{{ latest.imported_at }}">{{ latest.imported_at | local_datetime }}</time> · {{ "覆盖当前关注" if latest.complete else "合并导入" }}</p>
+        <p class="muted">{{ tr('最近导入') }} <time datetime="{{ latest.imported_at }}">{{ latest.imported_at | local_datetime }}</time> · {{ tr("覆盖当前关注") if latest.complete else tr("合并导入") }}</p>
         <div class="controls changes">
             {% for kind, label in changes.items() %}
             {% if latest.counts[kind] %}
-            <a href="{{ url_for('following_home', scope='all', change=kind, order=filters.get('order'), _anchor='accounts') }}">{{ label }} {{ latest.counts[kind] }}</a>
+            <a href="{{ url_for('following_home', scope='all', change=kind, order=filters.get('order'), _anchor='accounts') }}">{{ tr(label) }} {{ latest.counts[kind] }}</a>
             {% endif %}
             {% endfor %}
         </div>
@@ -61,68 +61,68 @@
 
     <section class="panel" id="accounts" aria-labelledby="accounts-title">
         <header class="section-header">
-            <h2 id="accounts-title">{{ "关注记录" if filters.get("account") else "关注列表" }}</h2>
-            <span class="muted">{{ matches }} 个结果</span>
+            <h2 id="accounts-title">{{ tr("关注记录") if filters.get("account") else tr("关注列表") }}</h2>
+            <span class="muted">{{ matches }} {{ tr('个结果') }}</span>
             {{ order_link(order_url, filters.get('order')) }}
         </header>
         {% if filters.get("account") or filters.get("change") %}
         <p>
-            {% if filters.get("change") %}最近导入 · {{ changes.get(filters.change, "") }}{% endif %}
-            <a href="{{ url_for('following_home', order=filters.get('order'), _anchor='accounts') }}">查看全部关注</a>
+            {% if filters.get("change") %}{{ tr('最近导入 ·') }} {{ changes.get(filters.change, "") }}{% endif %}
+            <a href="{{ url_for('following_home', order=filters.get('order'), _anchor='accounts') }}">{{ tr('查看全部关注') }}</a>
         </p>
         {% endif %}
         {% if filters.get("review") == "unfollow" %}
-        <p class="muted">「待取关」是本地标记。打开 X 主页可手动取消关注。</p>
+        <p class="muted">{{ tr('「待取关」是本地标记。打开 X 主页可手动取消关注。') }}</p>
         {% endif %}
         <form class="controls filters" method="get" action="{{ url_for('following_home', _anchor='accounts') }}">
             {{ order_field(filters.get('order')) }}
-            <input type="search" name="q" value="{{ filters.get('q', '') }}" aria-label="搜索关注" placeholder="搜索名字、用户名、简介或备注">
-            <select name="scope" aria-label="关注范围">
-                <option value="current">当前关注</option>
-                <option value="all"{% if filters.get('scope') == 'all' %} selected{% endif %}>含本轮未出现</option>
+            <input type="search" name="q" value="{{ filters.get('q', '') }}" aria-label="{{ tr('搜索关注') }}" placeholder="{{ tr('搜索名字、用户名、简介或备注') }}">
+            <select name="scope" aria-label="{{ tr('关注范围') }}">
+                <option value="current">{{ tr('当前关注') }}</option>
+                <option value="all"{% if filters.get('scope') == 'all' %} selected{% endif %}>{{ tr('含本轮未出现') }}</option>
             </select>
-            <select name="group" aria-label="按分组筛选">
-                <option value="">全部分组</option>
+            <select name="group" aria-label="{{ tr('按分组筛选') }}">
+                <option value="">{{ tr('全部分组') }}</option>
                 {% for group_id, name in groups.items() %}
                 <option value="{{ group_id }}"{% if filters.get('group') == group_id|string %} selected{% endif %}>{{ name }}</option>
                 {% endfor %}
             </select>
-            <select name="review" aria-label="按整理状态筛选">
-                <option value="">全部状态</option>
+            <select name="review" aria-label="{{ tr('按整理状态筛选') }}">
+                <option value="">{{ tr('全部状态') }}</option>
                 {% for value, label in reviews.items() %}
-                <option value="{{ value }}"{% if filters.get('review') == value %} selected{% endif %}>{{ label }}</option>
+                <option value="{{ value }}"{% if filters.get('review') == value %} selected{% endif %}>{{ tr(label) }}</option>
                 {% endfor %}
             </select>
-            <button type="submit">筛选</button>
+            <button type="submit">{{ tr('筛选') }}</button>
         </form>
 
         {% if accounts %}
         <form id="following-batch" class="controls batch" action="{{ url_for('following_edit') }}" method="post">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             {{ keep_filters() }}
-            <label><input type="checkbox" id="following-select-all"> 全选已加载</label>
+            <label><input type="checkbox" id="following-select-all"> {{ tr('全选已加载') }}</label>
             {% if groups %}
-            <select name="group_id" aria-label="目标分组">
+            <select name="group_id" aria-label="{{ tr('目标分组') }}">
                 {% for group_id, name in groups.items() %}<option value="{{ group_id }}">{{ name }}</option>{% endfor %}
             </select>
-            <button type="submit" name="action" value="add" class="secondary">加入分组</button>
-            <button type="submit" name="action" value="remove" class="secondary">移出分组</button>
+            <button type="submit" name="action" value="add" class="secondary">{{ tr('加入分组') }}</button>
+            <button type="submit" name="action" value="remove" class="secondary">{{ tr('移出分组') }}</button>
             {% endif %}
-            <select name="batch_review" aria-label="批量整理状态">
-                {% for value, label in reviews.items() %}<option value="{{ value }}">{{ label }}</option>{% endfor %}
+            <select name="batch_review" aria-label="{{ tr('批量整理状态') }}">
+                {% for value, label in reviews.items() %}<option value="{{ value }}">{{ tr(label) }}</option>{% endfor %}
             </select>
-            <button type="submit" name="action" value="review" class="secondary">标记所选</button>
+            <button type="submit" name="action" value="review" class="secondary">{{ tr('标记所选') }}</button>
         </form>
-        <p class="muted">已绑定 X List 的分组，单选调整时会同步到 X。多选整理只保存到本地。</p>
+        <p class="muted">{{ tr('已绑定 X List 的分组，单选调整时会同步到 X。多选整理只保存到本地。') }}</p>
 
         {% include 'following_cards.html' %}
         <div id="following-more" class="following-more">
             <span id="following-load-status" class="muted" role="status"></span>
-            <button type="button" class="secondary" id="following-load-retry" hidden>继续加载</button>
-            {% if next_url %}<noscript><a href="{{ next_url }}#accounts">继续浏览</a></noscript>{% endif %}
+            <button type="button" class="secondary" id="following-load-retry" hidden>{{ tr('继续加载') }}</button>
+            {% if next_url %}<noscript><a href="{{ next_url }}#accounts">{{ tr('继续浏览') }}</a></noscript>{% endif %}
         </div>
         {% else %}
-        <p class="muted">{{ "没有符合筛选条件的账号。" if latest else "导入关注清单后，账号会显示在这里。" }}</p>
+        <p class="muted">{{ tr("没有符合筛选条件的账号。") if latest else tr("导入关注清单后，账号会显示在这里。") }}</p>
         {% endif %}
 
     </section>

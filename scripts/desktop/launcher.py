@@ -41,7 +41,9 @@ class ShutdownGate:
                 self.active += 1
         if not accepted:
             start_response("503 Service Unavailable", [("Content-Type", "text/plain; charset=utf-8")])
-            yield "正在保存并关闭，请稍候。".encode()
+            message = ("Saving changes and closing. Please wait." if os.getenv("X_BOOKMARK_LANGUAGE") == "en"
+                       else "正在保存并关闭，请稍候。")
+            yield message.encode()
             return
         try:
             response = self.app(environ, start_response)
@@ -154,7 +156,7 @@ def main(repo, support):
             run(repo, support, log, BrowserError, sync_playwright)
 
 
-def run(repo, support, log, BrowserError, sync_playwright):
+def run(repo, support, log, BrowserError, sync_playwright, translate=str):
     profile = support / "Chrome"
     reports = support / "Reports"
     profile.mkdir(exist_ok=True)
@@ -216,7 +218,8 @@ def run(repo, support, log, BrowserError, sync_playwright):
                     elif deleting:
                         note = "正在退出：等待取消收藏完成…"
                     elif state["status"] in RUNNING_FETCH:
-                        note = f"正在退出：等待帖子信息保存（{state['processed']} / {state['total']}）…"
+                        note = translate("正在退出：等待帖子信息保存（{processed} / {total}）…").format(
+                            processed=state["processed"], total=state["total"])
                     else:
                         note = "正在退出：等待网页操作完成并保存…"
                 else:
@@ -267,19 +270,19 @@ def run(repo, support, log, BrowserError, sync_playwright):
                             count = payload["unique_tweet_count"]
                             report = updated
                             if payload["status"] == "complete":
-                                note = f"采集完成，已保存 {count} 条。可预览导入。"
+                                note = translate("采集完成，已保存 {count} 条。可预览导入。").format(count=count)
                             elif count:
-                                note = f"采集结束，已保存 {count} 条部分结果。可预览导入。"
+                                note = translate("采集结束，已保存 {count} 条部分结果。可预览导入。").format(count=count)
                             else:
                                 note = "采集结束，未读取到收藏。请检查 Chrome 中的 X 页面。"
                         except (OSError, ValueError, KeyError):
                             note = "采集结束，但无法验证报告。"
                     else:
-                        note = f"采集未生成新报告（状态 {code}）。"
+                        note = translate("采集未生成新报告（状态 {code}）。").format(code=code)
 
                 display = (note, bool(report), quitting)
                 if display != last_note:
-                    print(f"[launcher] {note}", flush=True)
+                    print(f"[launcher] {note}", file=log, flush=True)
                     notify(note, ready=True, preview=bool(report), quitting=quitting, url=web_url)
                     last_note = display
 

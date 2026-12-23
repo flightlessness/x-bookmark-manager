@@ -1,15 +1,15 @@
 {% macro post_text(item, fallback) -%}
 {% if item.x_post_unavailable_reason %}
 <p class="x-post-unavailable">
-    X 原帖不可用 · 已保留本地收藏
-    {%- if item.x_post_unavailable_reason == 'suspended' %} · 作者账号已被封禁
-    {%- elif item.x_post_unavailable_reason == 'deleted' %} · X 显示原帖已删除
+    {{ tr('X 原帖不可用 · 已保留本地收藏') }}
+    {%- if item.x_post_unavailable_reason == 'suspended' %} {{ tr('· 作者账号已被封禁') }}
+    {%- elif item.x_post_unavailable_reason == 'deleted' %} {{ tr('· X 显示原帖已删除') }}
     {%- endif %}
 </p>
 {% endif %}
 <div class="post-text">
     {%- if item.article_url -%}
-        <a href="{{ item.article_url }}" target="_blank" rel="noopener noreferrer">阅读 X Article ↗</a>
+        <a href="{{ item.article_url }}" target="_blank" rel="noopener noreferrer">{{ tr('阅读 X Article ↗') }}</a>
     {%- endif -%}
     {%- if item.text and (not item.article_url or item.article_url not in item.text) -%}
         {%- if item.article_url %}<br>{% endif -%}

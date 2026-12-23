@@ -33,7 +33,7 @@
         loading = true;
         retry.hidden = true;
         observer?.unobserve(sentinel);
-        status.textContent = "正在加载更多关注…";
+        status.textContent = uiText("正在加载更多关注…", "Loading more accounts…");
         try {
             const url = new URL(next, location.origin);
             url.searchParams.set("fragment", "1");
@@ -55,7 +55,7 @@
             if (next && observer) observer.observe(sentinel);
             else retry.hidden = !next;
         } catch {
-            status.textContent = "加载失败。";
+            status.textContent = uiText("加载失败。", "Loading failed.");
             retry.hidden = false;
         } finally {
             loading = false;

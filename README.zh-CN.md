@@ -1,24 +1,28 @@
-# X 收藏管理器 · v0.1.0
+# X 收藏管理器 · v0.2.0
 
-**简体中文** · [English](README.md) · [英文操作指南](README.en.md)
+**简体中文** · [English](README.md) · [英文指南](README.en.md) · [使用指南](GUIDE.md) · [更新记录](CHANGELOG.md)
 
 ![X 收藏管理器 · 在本机整理收藏](docs/bookmarks.svg)
 
-用浏览器搜索、分类和备份自己的 X 收藏。每个人在自己的电脑上运行一份，数据库留在解压目录。这个版本仍在测试。
+在自己的电脑上导入、搜索、分类和备份 X 收藏。可按作者筛选、核对收藏、管理关注分组。
 
-**[下载 v0.1.0 ZIP](https://github.com/flightlessness/x-bookmark-manager/releases/download/v0.1.0/X-Bookmark-Manager-v0.1.0.zip)** · [SHA-256 校验文件](https://github.com/flightlessness/x-bookmark-manager/releases/download/v0.1.0/X-Bookmark-Manager-v0.1.0.zip.sha256) · [详细使用指南](GUIDE.md) · [反馈问题](https://github.com/flightlessness/x-bookmark-manager/issues)
+**[下载 Mac 安装包](https://github.com/flightlessness/x-bookmark-manager/releases/download/v0.2.0/X-Bookmark-Manager-0.2.0-mac-arm64.dmg)** · [SHA-256](https://github.com/flightlessness/x-bookmark-manager/releases/download/v0.2.0/X-Bookmark-Manager-0.2.0-mac-arm64.dmg.sha256) · [Python 版 ZIP](https://github.com/flightlessness/x-bookmark-manager/releases/download/v0.2.0/X-Bookmark-Manager-0.2.0-python.zip) · [ZIP 校验](https://github.com/flightlessness/x-bookmark-manager/releases/download/v0.2.0/X-Bookmark-Manager-0.2.0-python.zip.sha256) · [全部下载](https://github.com/flightlessness/x-bookmark-manager/releases/tag/v0.2.0)
 
-**先试用**　按回车进入本地模式，粘贴一条链接，再导入一次即可验证自动去重。要同步个人收藏，再选择专用 Chrome 模式。
+## Mac 独立版
 
-支持批量导入、按作者和分类筛选、增量同步、全量核对、回收站和关注分组。优先在 macOS 上测试。请勿在公开反馈中上传数据库、登录信息或完整诊断报告。
+适用 Apple 芯片 Mac 和 macOS 26，内置 Python。支持简体中文和英文。
 
-## 选哪个版本
+1. 打开 DMG，将应用拖到「应用程序」后启动。此版本使用临时签名，未经 Apple 公证。若系统无法验证开发者，请先确认来源和校验值，再参阅 [Apple 说明](https://support.apple.com/zh-cn/102445)。若提示损坏或含恶意软件，请停止。
+2. 点击「运行自检」，再打开本地收藏库。点击「粘贴帖子链接」即可导入，无需登录。也可以通过应用菜单临时体验，关闭后会清空试用数据。
+3. 同步 X 时需要安装 Google Chrome。点「切换模式」后选「使用专用 Chrome」，在专用窗口登录自己的账号。操作前请先备份。
 
-- **第一次使用**，下载上方 ZIP 并完整解压。包内有启动器、中英文说明和许可证。启动器和网页界面目前为中文，无需 Git。
-- **想看最新改动**，查看 [更新记录](CHANGELOG.md)或克隆本仓库的 `main` 分支。源码和说明可以先于下载包更新。已解压的程序不会自动升级，换版本前请先[备份数据](#数据去向与备份)。
-- **查找历史版本**，[v0.1.0-preview.1](https://github.com/flightlessness/x-bookmark-manager/releases/tag/v0.1.0-preview.1) 保留了最初的预发布包。上方校验文件只对应上方 ZIP。
+点「显示数据文件夹」查看独立版的收藏库。正式版与 Python 版、预览版的数据相互独立。迁移前退出两个版本，备份目标文件，再复制 `bookmarks.db` 和 `bookmark_media/`。核对数据前保留旧目录。请重新登录，勿复制浏览器会话。
 
-## 第一次打开
+## Python 版
+
+启动时在模式菜单输入 `en` 或 `zh`，启动器会记住选择。网页顶部的 English / 简体中文可单独切换此浏览器的显示语言。帖子正文、笔记和自定义分类保留原文。解压后即可按下方说明使用，无需克隆仓库。更新时请从[项目首页](https://github.com/flightlessness/x-bookmark-manager)获取新包，先按下文备份数据，再解压到新目录。旧包不会自动更新。
+
+### 第一次打开
 
 1. 安装 [Python 3](https://www.python.org/downloads/)（3.11 或更新版本，开发环境使用 3.15）。Windows 安装时请启用 Python 启动器或加入 PATH。需要同步 X 时再安装 [Google Chrome](https://www.google.com/chrome/)。
 2. 完整解压到自己有写入权限、打算长期保存的文件夹。避免放到共享或自动同步的目录。首次启动需要联网下载 Python 依赖，启动器会生成独立环境和本机密钥。日常使用无需 Git、Node.js 或 X 开发者账号。
@@ -63,9 +67,9 @@
 
 ## 继续使用
 
-[使用指南](GUIDE.md)包含增量同步、全量核对、回收站、关注分组、X List 和手机访问。部分界面沿用 Mac 字样。命令行可用 `python3 start.py --local` 或 `python3 start.py --chrome` 直接进入对应模式。
+随包的 `GUIDE.md` 包含增量同步、全量核对、回收站、关注分组、X List 和手机访问。部分界面沿用 Mac 字样。命令行可用 `python3 start.py --local` 或 `python3 start.py --chrome` 直接进入对应模式。
 
-开发者可先看[维护指南](AGENTS.md)和[后续计划](ROADMAP.md)。运行 `python3 start.py --setup` 只安装依赖和创建配置，然后用 `.venv/bin/python -m unittest discover -s tests -v` 做本地回归测试。Windows 将解释器路径换为 `.venv\Scripts\python.exe`。测试使用临时数据库和模拟响应。
+开发者可运行 `python3 start.py --setup` 只安装依赖和创建配置，然后用 `.venv/bin/python -m unittest discover -s tests -v` 做本地回归测试。Windows 将解释器路径换为 `.venv\Scripts\python.exe`。测试使用临时数据库和模拟响应。
 
 ## 许可证
 

@@ -10,7 +10,7 @@ let bookmarkDialogPending = false;
 function showBookmarkDialog(message, confirmation = true) {
     if (bookmarkDialogPending) return Promise.resolve(false);
     bookmarkDialogPending = true;
-    dialogTitle.textContent = confirmation ? "确认操作" : "提示";
+    dialogTitle.textContent = confirmation ? uiText("确认操作", "Confirm action") : uiText("提示", "Notice");
     dialogMessage.textContent = message;
     dialogCancel.hidden = !confirmation;
     bookmarkDialog.returnValue = "";

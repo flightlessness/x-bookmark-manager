@@ -195,6 +195,46 @@ class AppTests(TestCase):
         with self.client.session_transaction() as session:
             self.csrf = session["csrf_token"]
 
+    def test_language_switch_persists_without_translating_user_content(self):
+        database.save_bookmark({"tweet_id": "9001", "text": "搜索", "author_name": "未分类"})
+        response = self.client.get("/settings/language/en/index?q=9001", follow_redirects=True)
+        self.assertEqual(response.request.args["q"], "9001")
+        html = response.get_data(as_text=True)
+        self.assertIn('<html lang="en">', html)
+        self.assertIn("My bookmarks", html)
+        self.assertIn("搜索", html)
+        self.assertIn("未分类", html)
+        html = self.client.post("/import-notes", data={"notes": "https://x.com/test/status/9001"}).get_data(as_text=True)
+        self.assertIn("Duplicates skipped: 1", html)
+        response = self.client.post("/categories", data={"action": "create", "csrf_token": self.csrf, "name": "搜索"},
+                                    follow_redirects=True)
+        self.assertIn("Created category “搜索”.", response.get_data(as_text=True))
+        self.assertEqual(self.client.get("/sync/status").json["message"], "Ready to sync.")
+        self.assertIn("Trash is empty.", self.client.get("/trash").get_data(as_text=True))
+        self.client.get("/settings/language/zh/trash_route")
+        self.assertIn("回收站还是空的。", self.client.get("/trash").get_data(as_text=True))
+
+    def test_english_pages_and_error_paths(self):
+        from ui_strings import english
+        database.save_bookmark({"tweet_id": "441", "author_id": "101", "text": "Read later"})
+        self.client.get("/settings/language/en/index")
+        for path in ["/", "/sync", "/trash", "/following", "/following/lists"]:
+            page = self.client.get(path)
+            self.assertEqual(page.status_code, 200)
+            html = page.get_data(as_text=True)
+            self.assertIn('<html lang="en">', html)
+            self.assertIn("简体中文", html)
+            visible = re.sub(r"<(script|style)\b.*?</\1>", "", html, flags=re.S)
+            self.assertNotRegex(visible.replace("简体中文", ""), "[一-龥]")
+        self.assertIn("Author 101 · 1 post<", self.client.get("/").get_data(as_text=True))
+        denied = self.client.get("/", base_url="http://example.com", headers={"Accept-Language": "en-US"})
+        self.assertEqual(denied.status_code, 403)
+        self.assertIn("Use the local address", denied.get_data(as_text=True))
+        self.assertEqual(english("已移动 {count} 条收藏。").format(count=1), "Bookmarks moved: 1.")
+        self.assertEqual(english("取消收藏失败：Chrome 页面操作超时。"), "Could not remove bookmark. Chrome timed out.")
+        self.assertEqual(english("X List 请求未确认成功（HTTP 403）。"), "X List request not confirmed (HTTP 403).")
+        self.assertEqual(self.client.get("/settings/language/en/unknown").status_code, 404)
+
     def preview(self, tweet_id, timestamp):
         report = {
             "started_at": timestamp,

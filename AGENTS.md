@@ -2,6 +2,10 @@
 
 这个项目把 X 帖子链接整理成一个本地收藏库。主流程是把 Notes 里的链接导入 SQLite，用 FxTwitter 补全帖子信息，再在网页里浏览、搜索和整理。取消 X 收藏通过已登录的 Chrome 单条执行。远端分页由独立脚本运行，网页可以预览报告并导入新增收藏。
 
+## 构建 Mac 应用
+
+在 Apple 芯片 Mac（macOS 26）安装 Xcode Command Line Tools 和 Homebrew Python 3.15。用该版本建立干净的 `.venv`，执行 `.venv/bin/python -m pip install -r requirements.txt` 后，在项目根目录运行 `.venv/bin/python scripts/macos/build.py`。构建会验证双语运行环境及临时签名，并在 `dist/` 生成 DMG、应用 ZIP 和校验文件。只在干净的工作目录构建，勿打包个人运行目录。运行时的依赖清单见 [构建脚本](scripts/macos/build.py)。
+
 ## 启动和验证
 
 使用 [README](README.md) 中的启动器。安装 Python 3.11 或更新版本后，在干净的源码目录运行以下命令。

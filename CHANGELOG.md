@@ -1,5 +1,11 @@
 # X 收藏管理器更新记录
 
+## 2026-12-23 · [v0.2.0](https://github.com/flightlessness/x-bookmark-manager/releases/tag/v0.2.0)
+
+- 新增 Mac 独立版，内置 Python，提供独立窗口、临时体验、启动自检和模式切换。适用于 Apple 芯片 Mac 和 macOS 26。临时签名，未公证。
+- 启动器与管理界面支持简体中文和英文。Python 版支持在启动菜单输入 `zh` 或 `en`。
+- 提供 DMG、Mac 应用 ZIP、Python ZIP 和各自的 SHA-256 校验文件。旧版数据需手动迁移。
+
 ## 2026-12-23 · [v0.1.0](https://github.com/flightlessness/x-bookmark-manager/releases/tag/v0.1.0)
 
 - 首个正式版沿用已公开的程序代码，提供本地整理和专用 Chrome 同步两种模式。

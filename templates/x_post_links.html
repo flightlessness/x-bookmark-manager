@@ -13,6 +13,6 @@
 
 {% macro x_post_web_fallback(item) -%}
     {% if ios %}
-        <a href="{{ x_post_web_url(item) }}" target="_blank" rel="noopener noreferrer">网页链接 ↗</a>
+        <a href="{{ x_post_web_url(item) }}" target="_blank" rel="noopener noreferrer">{{ tr('网页链接 ↗') }}</a>
     {% endif %}
 {%- endmacro %}

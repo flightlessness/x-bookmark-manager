@@ -7,6 +7,6 @@ document.querySelectorAll("[data-reverse-list]").forEach(button => {
     button.addEventListener("click", () => {
         list.append(...Array.from(list.children).reverse());
         reversed = !reversed;
-        button.textContent = reversed ? "恢复默认顺序" : "倒序";
+        button.textContent = reversed ? uiText("恢复默认顺序", "Restore default order") : uiText("倒序", "Reverse order");
     });
 });

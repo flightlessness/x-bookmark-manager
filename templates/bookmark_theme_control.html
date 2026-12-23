@@ -1,8 +1,9 @@
 <div class="theme-control">
-    <label for="bookmark-theme">外观</label>
+    <a href="{{ switch_url() }}" hreflang="{{ 'zh-CN' if ui_language() == 'en' else 'en' }}" lang="{{ 'zh-CN' if ui_language() == 'en' else 'en' }}">{{ '简体中文' if ui_language() == 'en' else 'English' }}</a>
+    <label for="bookmark-theme">{{ tr('外观') }}</label>
     <select id="bookmark-theme">
-        <option value="system">跟随系统</option>
-        <option value="light">浅色</option>
-        <option value="dark">深色</option>
+        <option value="system">{{ tr('跟随系统') }}</option>
+        <option value="light">{{ tr('浅色') }}</option>
+        <option value="dark">{{ tr('深色') }}</option>
     </select>
 </div>
