@@ -1,6 +1,6 @@
 # 使用指南
 
-[安装与备份](README.md) · [English quick start](README.en.md) · [更新记录](CHANGELOG.md)
+[安装与备份](README.zh-CN.md) · [English quick start](README.en.md) · [更新记录](CHANGELOG.md)
 
 第一次使用时，启动后按回车进入模式 1，先试试粘贴链接和分类。要同步或取消 X 收藏，请重新启动并选模式 2，在专用 Chrome 登录后回到终端输入 `login`，确认账号再输入 `open`。
 

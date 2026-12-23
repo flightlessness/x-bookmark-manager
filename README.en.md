@@ -1,6 +1,6 @@
 # X Bookmark Manager · Local preview
 
-[简体中文](README.md) · **English**
+[Overview](README.md) · [简体中文](README.zh-CN.md) · **English guide**
 
 Save X posts to a searchable library on your computer. Import links from notes, filter by author or category, and keep local copies of post text and images. You can start without signing in to X.
 

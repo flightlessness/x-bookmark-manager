@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="268" viewBox="0 0 1120 268" role="img" aria-labelledby="title desc">
+<title id="title">X Bookmark Manager</title>
+<desc id="desc">A stack of saved posts with a bookmark ribbon, search and category labels.</desc>
+<defs>
+<linearGradient id="paper" x2=".92" y2="1"><stop stop-color="#132135"/><stop offset="1" stop-color="#203d49"/></linearGradient>
+<pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="4" cy="4" r="1.25" fill="#91bcc6" opacity=".18"/></pattern>
+</defs>
+<rect width="1120" height="268" rx="22" fill="url(#paper)"/>
+<rect x="560" width="560" height="268" fill="url(#dots)"/>
+<g font-family="system-ui, sans-serif">
+<path d="M56 47h21v29L66.5 69 56 76Z" fill="#7fecd3"/>
+<text x="93" y="68" font-size="15" letter-spacing="3.4" font-weight="600" fill="#95edda">LOCAL LIBRARY</text>
+<text x="52" y="148" font-size="53" letter-spacing="-1.9" font-weight="700" fill="#f5f9fc">X Bookmark Manager</text>
+<text x="56" y="202" font-size="22" fill="#c2d9e1">Save posts. Find them again. Keep a local copy.</text>
+<g transform="translate(746 43)">
+<rect width="270" height="171" rx="17" fill="#497a88" transform="rotate(-11 135 86)"/>
+<rect width="270" height="171" rx="17" fill="#87decd" transform="rotate(9 135 86)"/>
+<rect width="270" height="171" rx="17" fill="#f5faf9"/>
+<path d="M209 0h33v57L225.5 46 209 57Z" fill="#16786c"/>
+<circle cx="38" cy="36" r="14" fill="#254b5d"/>
+<path d="M66 35h86M28 77h188M28 97h128" fill="none" stroke-linecap="round" stroke="#a9c4cb" stroke-width="8"/>
+<rect x="23" y="121" width="96" height="30" rx="15" fill="#c4f0e4"/>
+<text x="71" y="141" text-anchor="middle" font-size="14" fill="#136556">Research</text>
+<circle cx="222" cy="130" r="11" stroke="#294b58" stroke-width="4" fill="none"/><path d="m231 139 10 10" stroke-width="4" stroke-linecap="round" stroke="#294b58"/>
+</g></g></svg>
