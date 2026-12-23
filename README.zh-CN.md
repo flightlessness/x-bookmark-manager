@@ -1,22 +1,34 @@
 # X 收藏管理器 · v0.2.0
 
-**简体中文** · [English](README.md) · [英文指南](README.en.md) · [使用指南](GUIDE.md) · [更新记录](CHANGELOG.md)
+[English](README.en.md) · [使用指南](GUIDE.md) · [开发计划](ROADMAP.md) · [更新记录](CHANGELOG.md)
 
-![X 收藏管理器 · 在本机整理收藏](docs/bookmarks.svg)
-
-在自己的电脑上导入、搜索、分类和备份 X 收藏。可按作者筛选、核对收藏、管理关注分组。
+按关键词或作者搜索 X 收藏，分类整理，并在 Mac 上保留已获取的正文和图片。
 
 **[下载 Mac 安装包](https://github.com/flightlessness/x-bookmark-manager/releases/download/v0.2.0/X-Bookmark-Manager-0.2.0-mac-arm64.dmg)** · [SHA-256](https://github.com/flightlessness/x-bookmark-manager/releases/download/v0.2.0/X-Bookmark-Manager-0.2.0-mac-arm64.dmg.sha256) · [Python 版 ZIP](https://github.com/flightlessness/x-bookmark-manager/releases/download/v0.2.0/X-Bookmark-Manager-0.2.0-python.zip) · [ZIP 校验](https://github.com/flightlessness/x-bookmark-manager/releases/download/v0.2.0/X-Bookmark-Manager-0.2.0-python.zip.sha256) · [全部下载](https://github.com/flightlessness/x-bookmark-manager/releases/tag/v0.2.0)
 
+**电脑已有 [Google Chrome](https://www.google.com/chrome/)？** Mac 独立版内置 Python、Playwright 和浏览器驱动。同步收藏只需联网并登录 X，无需终端、浏览器扩展、Python 版 ZIP 或 X 开发者账号。
+
+![X 收藏管理器界面](docs/bookmarks.svg)
+
 ## Mac 独立版
 
-适用 Apple 芯片 Mac 和 macOS 26，内置 Python。支持简体中文和英文。
+**Apple 芯片 · macOS 26 · 支持简体中文和英文**
 
-1. 打开 DMG，将应用拖到「应用程序」后启动。此版本使用临时签名，未经 Apple 公证。若系统无法验证开发者，请先确认来源和校验值，再参阅 [Apple 说明](https://support.apple.com/zh-cn/102445)。若提示损坏或含恶意软件，请停止。
-2. 点击「运行自检」，再打开本地收藏库。点击「粘贴帖子链接」即可导入，无需登录。也可以通过应用菜单临时体验，关闭后会清空试用数据。
-3. 同步 X 时需要安装 Google Chrome。点「切换模式」后选「使用专用 Chrome」，在专用窗口登录自己的账号。操作前请先备份。
+1. 打开 DMG，将「X Bookmark Manager」拖到「应用程序」。Mac ZIP 内是同一款应用。此版本使用临时签名，未经 Apple 公证。打开前请核对来源和对应的 SHA-256。若系统无法验证开发者，请参阅 [Apple 说明](https://support.apple.com/zh-cn/102445)。若提示损坏或含恶意软件，请停止。
+2. 启动后点击「运行自检」。自检使用临时数据检查内置工具和本地服务，不会验证 X 登录状态。
+3. 选择「打开本地收藏库」即可粘贴链接、搜索和分类，无需登录。也可以从应用菜单选择「临时体验」，关闭后会清空试用数据。
+
+### 同步 X 收藏
+
+1. 选择「使用专用 Chrome」。如果已打开本地收藏库，先点「切换模式」。
+2. 在启动窗口点「登录 X」，在新打开的 Chrome 窗口中确认账号。这个窗口使用独立的浏览器资料，每个收藏库建议只用一个 X 账号。
+3. 点「重新打开收藏库」，进入「同步 X 收藏」页面，再点同名按钮。保持 Mac 唤醒，完成后查看结果。
+
+**取消收藏会修改 X 账号。** 回收站只能恢复本地副本。结束使用时请在启动窗口点「退出」。
 
 点「显示数据文件夹」查看独立版的收藏库。正式版与 Python 版、预览版的数据相互独立。迁移前退出两个版本，备份目标文件，再复制 `bookmarks.db` 和 `bookmark_media/`。核对数据前保留旧目录。请重新登录，勿复制浏览器会话。
+
+Mac 独立版遇到问题，请查看[故障排查](GUIDE.md#故障排查)。下方安装步骤仅适用于 Python 版 ZIP。
 
 ## Python 版
 
@@ -50,12 +62,12 @@
 
 ## 数据去向与备份
 
-- 本地导入链接不会主动同步到 X。手动补全和 X 同步后的自动补全会把帖子 ID 发给 FxTwitter，并从媒体来源下载图片。显示外部图片也可能发出网络请求。X List 同步需单独授权，可能产生 API 费用。
+- 本地导入链接不会主动同步到 X。手动补全和 X 同步后的自动补全会把帖子 ID 发给 FxTwitter，并从媒体来源下载图片。显示外部图片也可能发出网络请求。v0.2.0 已绑定的 X List 仍可能同步，详见[版本说明](GUIDE.md#整理已关注博主)。
 - 默认仅本机可访问。手机局域网访问仅适用于 Mac，使用 HTTP，请只在可信网络开启并保留密码。不要把服务或 Chrome 调试端口暴露到公网。
 - 退出程序后备份 `bookmarks.db` 和 `bookmark_media/`（如果存在）。升级时先解压新版本，启动一次后退出，再把旧数据复制到新目录。覆盖前先备份目标文件。保留旧目录直到核对完成。
 - 不要把使用过的整个目录发给别人。`.env`、`.runtime/`（含浏览器登录状态和日志）、`tokens*.json`、诊断报告、数据库和图片均可能含私人信息。换机时建议重新登录和授权。
 
-## 常见问题
+## Python 版常见问题
 
 | 情况 | 解决办法 |
 | --- | --- |
@@ -67,7 +79,7 @@
 
 ## 继续使用
 
-随包的 `GUIDE.md` 包含增量同步、全量核对、回收站、关注分组、X List 和手机访问。部分界面沿用 Mac 字样。命令行可用 `python3 start.py --local` 或 `python3 start.py --chrome` 直接进入对应模式。
+[使用指南](GUIDE.md)包含增量同步、全量核对、回收站、关注分组和手机访问。命令行可用 `python3 start.py --local` 或 `python3 start.py --chrome` 直接进入对应模式。
 
 开发者可运行 `python3 start.py --setup` 只安装依赖和创建配置，然后用 `.venv/bin/python -m unittest discover -s tests -v` 做本地回归测试。Windows 将解释器路径换为 `.venv\Scripts\python.exe`。测试使用临时数据库和模拟响应。
 
