@@ -1,6 +1,8 @@
 import AppKit
 import Foundation
 
+let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String ?? "X Bookmark Manager"
+
 func managerTask(mode: String, language: String) -> Process {
     let task = Process()
     let resource = Bundle.main.resourceURL!
@@ -56,10 +58,11 @@ if CommandLine.arguments.dropFirst() == ["--verify-bundle"] {
     var stopping = false
     var closing = false
     var online = false
+    var chromeFound = false
     var zh: Bool { language.indexOfSelectedItem == 1 }
     func text(_ en: String, _ cn: String) -> String { zh ? cn : en }
     let support = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/X Bookmark Manager")
+        .appendingPathComponent("Library/Application Support").appendingPathComponent(appName)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         signal(SIGPIPE, SIG_IGN)
@@ -70,7 +73,7 @@ if CommandLine.arguments.dropFirst() == ["--verify-bundle"] {
         submenu.autoenablesItems = false
         submenu.addItem(trialItem)
         submenu.addItem(.separator())
-        submenu.addItem(withTitle: "Quit X Bookmark Manager", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        submenu.addItem(withTitle: "Quit " + appName, action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         let menuItem = NSMenuItem()
         menuItem.submenu = submenu
         main.addItem(menuItem)
@@ -86,7 +89,7 @@ if CommandLine.arguments.dropFirst() == ["--verify-bundle"] {
         viewMenu.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         main.addItem(withTitle: "Window", action: nil, keyEquivalent: "").submenu = viewMenu
         NSApp.mainMenu = main
-        window.title = "X Bookmark Manager"
+        window.title = appName
         window.isReleasedWhenClosed = false
         window.delegate = self
         let view = window.contentView!
@@ -145,7 +148,7 @@ if CommandLine.arguments.dropFirst() == ["--verify-bundle"] {
     }
     @objc func refresh() {
         UserDefaults.standard.set(zh ? "zh" : "en", forKey: "Language")
-        title.stringValue = text("X Bookmark Manager", "X 收藏管理器")
+        title.stringValue = text(appName, appName.hasSuffix(" Dev") ? "X 收藏管理器 · 开发版" : "X 收藏管理器")
         detail.stringValue = text("Organize links without signing in. To sync or remove bookmarks on X, use a separate Chrome window.", "无需登录即可整理链接。要同步或取消 X 收藏，请选择专用 Chrome 模式。")
         trialItem.title = text("Try a temporary library", "临时体验（关闭后清空）")
         trialItem.isEnabled = true
@@ -171,6 +174,9 @@ if CommandLine.arguments.dropFirst() == ["--verify-bundle"] {
         case 13: return text("Check available disk space and access to the data folder. Keep your database.", "请检查磁盘空间和数据文件夹权限。请保留原数据库。")
         case 14: return text("Could not connect to dedicated Chrome. Close its window and try again.", "无法连接专用 Chrome。请关闭专用窗口后重试。")
         case 15: return text("Could not start the local web server. Check local network restrictions.", "本地网页服务启动失败。请检查本机网络限制。")
+        case 16: return text("The dedicated Chrome profile is unavailable. Close the previous dedicated session, then try again. Keep your regular Chrome open.", "专用 Chrome 资料目录不可用。请先关闭上次的专用会话后重试，无需关闭日常使用的 Chrome。")
+        case 17: return text("Dedicated Chrome disconnected. Reopen it and check your account before syncing again. Check any pending removals on X.", "专用 Chrome 连接中断。请重新打开专用窗口，确认账号后再同步。如有未确认的取消操作，请先到 X 核对。")
+        case 18: return text("The library database cannot be read. Quit and back up the data folder before restoring a known good copy.", "收藏数据库无法读取。请先退出并备份数据文件夹，再从可用的备份恢复。")
         default: return text("The app stopped unexpectedly. Run the self-test or reinstall the app. Keep your data folder.", "应用异常停止。请运行自检或重新安装应用，保留数据文件夹。")
         }
     }
@@ -181,7 +187,7 @@ if CommandLine.arguments.dropFirst() == ["--verify-bundle"] {
         first.isEnabled = false
         second.isEnabled = false
         utility.isEnabled = false
-        detail.stringValue = text("Waiting for background tasks to finish…", "正在等待后台任务保存完成…")
+        detail.stringValue = text("Saving the current operation. Remaining items will be left for later.", "正在保存当前操作，未处理的项目将留待下次继续。")
         send("quit")
     }
     @objc func action(_ sender: NSButton) {
@@ -203,6 +209,7 @@ if CommandLine.arguments.dropFirst() == ["--verify-bundle"] {
         trialItem.isEnabled = false
         online = mode == "chrome"
         let testing = mode == "diagnose"
+        chromeFound = false
         let task = managerTask(mode: mode, language: zh ? "zh" : "en")
         let commands = Pipe(), output = Pipe()
         task.standardInput = commands
@@ -217,23 +224,16 @@ if CommandLine.arguments.dropFirst() == ["--verify-bundle"] {
         detail.stringValue = testing
             ? text("Testing the bundled runtime and local server with a temporary library…", "正在使用临时收藏库检查内置环境和本地服务…")
             : text("Opening your library…", "正在打开收藏库…")
+        // Deliver all status lines before interpreting the exit code.
+        let drained = DispatchGroup()
+        drained.enter()
         task.terminationHandler = { p in
-            DispatchQueue.main.async {
-                self.returnToLauncher()
-                self.process = nil
-                self.input = nil
-                self.address = nil
-                if self.closing { NSApp.reply(toApplicationShouldTerminate: true); return }
-                self.stopping = false
-                self.refresh()
-                if p.terminationStatus != 0 {
-                    self.detail.stringValue = self.failure(p.terminationStatus)
-                } else if testing {
-                    self.detail.stringValue = self.text("Self-test passed. Python, the database, local server and browser driver are ready.", "自检通过。内置 Python、数据库、本地服务和浏览器驱动均可用。")
-                }
+            drained.notify(queue: .main) {
+                MainActor.assumeIsolated { self.finish(p.terminationStatus, testing: testing) }
             }
         }
         do { try task.run() } catch {
+            drained.leave()
             process = nil
             input = nil
             refresh()
@@ -241,6 +241,7 @@ if CommandLine.arguments.dropFirst() == ["--verify-bundle"] {
             return
         }
         DispatchQueue.global().async {
+            defer { drained.leave() }
             var pending = Data()
             while true {
                 let bytes = output.fileHandleForReading.availableData
@@ -250,8 +251,20 @@ if CommandLine.arguments.dropFirst() == ["--verify-bundle"] {
                     let line = String(decoding: pending[..<end], as: UTF8.self)
                     pending.removeSubrange(...end)
                     DispatchQueue.main.async {
-                        guard self.process === task, !testing, !self.stopping, self.address == nil,
-                              line.hasPrefix("URL http://127.0.0.1:"),
+                        guard self.process === task, !self.stopping else { return }
+                        if testing {
+                            if line == "CHROME_FOUND" { self.chromeFound = true }
+                            return
+                        }
+                        if self.online && line == "PAGE_ERROR" {
+                            self.detail.stringValue = self.text("Page unavailable. Check your connection, then try again. If Chrome closed, switch modes and reopen it.", "页面无法打开。请检查网络后重试。若专用 Chrome 已关闭，请切换模式后重新打开。")
+                            return
+                        }
+                        if self.online && line == "PAGE_READY" {
+                            self.showChromeInstructions()
+                            return
+                        }
+                        guard self.address == nil, line.hasPrefix("URL http://127.0.0.1:"),
                               let port = UInt16(line.dropFirst("URL http://127.0.0.1:".count)), port > 0,
                               let url = URL(string: "http://127.0.0.1:\(port)") else { return }
                         self.utility.title = self.text("Switch mode", "切换模式")
@@ -262,7 +275,7 @@ if CommandLine.arguments.dropFirst() == ["--verify-bundle"] {
                         if self.online { self.second.title = self.text("Sign in to X", "登录 X") }
                         self.second.isEnabled = self.online
                         if self.online {
-                            self.detail.stringValue = self.text("Your library is open in dedicated Chrome.", "收藏库已在专用 Chrome 中打开。")
+                            self.showChromeInstructions()
                         } else {
                             self.library = LibraryWindow(home: url, zh: self.zh, trial: mode == "trial") { [weak owner = self] in
                                 owner?.stopService()
@@ -273,6 +286,25 @@ if CommandLine.arguments.dropFirst() == ["--verify-bundle"] {
                 }
             }
         }
+    }
+    func finish(_ code: Int32, testing: Bool) {
+        returnToLauncher()
+        process = nil
+        input = nil
+        address = nil
+        if closing { NSApp.reply(toApplicationShouldTerminate: true); return }
+        stopping = false
+        refresh()
+        if code != 0 {
+            detail.stringValue = failure(code)
+        } else if testing {
+            detail.stringValue = chromeFound
+                ? text("Local checks passed. Chrome found. Sign in to X in dedicated Chrome to test sync.", "本地自检通过，已找到 Chrome。同步需要在专用 Chrome 中登录 X，自检不会访问账号。")
+                : text("Local checks passed. To sync with X, install Google Chrome in Applications.", "本地自检通过。未找到 Chrome。需要同步时，请将 Google Chrome 安装到「应用程序」。")
+        }
+    }
+    func showChromeInstructions() {
+        detail.stringValue = text("Sign in to X in the dedicated window, then reopen the library and choose Sync X bookmarks.", "请在专用窗口中登录 X，再点「重新打开收藏库」，选择「同步 X 收藏」。")
     }
     func windowShouldClose(_ sender: NSWindow) -> Bool { NSApp.terminate(nil); return false }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

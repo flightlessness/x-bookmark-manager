@@ -33,7 +33,7 @@ def configure_language(choice=None):
         choice = stored.read_text(encoding="utf-8", errors="replace").strip()
     if choice not in {"zh", "en"}:
         system = locale.getlocale()[0] or ""
-        choice = "zh" if system.lower().startswith("zh") else "en"
+        choice = "en" if system.lower().startswith("en") else "zh"
     os.environ["X_BOOKMARK_LANGUAGE"] = choice
 
 
@@ -86,7 +86,7 @@ def find_chrome():
     if sys.platform == "darwin":
         for base in (Path("/Applications"), Path.home() / "Applications"):
             path = base / "Google Chrome.app/Contents/MacOS/Google Chrome"
-            if path.is_file():
+            if path.is_file() and os.access(path, os.X_OK):
                 return str(path)
     elif os.name == "nt":
         for key in ("LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)"):
@@ -108,7 +108,7 @@ def local(launcher, on_ready=None):
     @app.app.before_request
     def require_chrome():
         if request.endpoint in {"sync_start", "start_delete_bookmarks", "delete_bookmark_route"}:
-            return jsonify(message=app.tr("请退出后选择模式 2，使用专用 Chrome。")), 409
+            return jsonify(message=app.tr("请切换到专用 Chrome 后重试。")), 409
 
     project, gate, server, url = launcher.start_website(ROOT, "http://127.0.0.1:0")
     try:

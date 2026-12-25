@@ -2,6 +2,8 @@
 
 [简体中文](ROADMAP.md) · [Installation](README.en.md) · [User guide](GUIDE.en.md) · [Changelog](CHANGELOG.md)
 
+The main branch includes the v0.2.1 source changes. See Releases for published downloads.
+
 ## Current focus
 
 The baseline is v0.2.0 on Apple silicon with macOS 26 and an existing Google Chrome installation. These are verification targets. Some checks still require a separate Mac or a test account.

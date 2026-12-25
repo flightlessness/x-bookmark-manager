@@ -1,4 +1,7 @@
 {% macro post_text(item, fallback) -%}
+{% if item.metadata_skip_reason and not item.x_post_unavailable_reason %}
+<p class="x-post-unavailable">{{ tr('原帖已删除，已停止重试。') if item.metadata_skip_reason == 'deleted' else tr('作者账号已封禁，已停止重试。') }}</p>
+{% endif %}
 {% if item.x_post_unavailable_reason %}
 <p class="x-post-unavailable">
     {{ tr('X 原帖不可用 · 已保留本地收藏') }}

@@ -150,6 +150,7 @@ def init_db():
             "metadata_status": "TEXT DEFAULT 'pending'",
             "metadata_error": "TEXT DEFAULT ''",
             "metadata_failed_at": "TEXT",
+            "metadata_skip_reason": "TEXT",
             "category_id": "INTEGER REFERENCES bookmark_categories(id) ON DELETE SET NULL",
             "content_type": "TEXT",
             "category_manual": "INTEGER NOT NULL DEFAULT 0",
@@ -169,6 +170,11 @@ def init_db():
                 WHERE x_deleted_confirmed_at IS NOT NULL
             """)
 
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS last_fetch_failures (
+                tweet_id TEXT PRIMARY KEY REFERENCES bookmarks(tweet_id) ON DELETE CASCADE
+            )
+        """)
         if "category_id" not in columns:
             migrate_category_names(conn)
         if "content_type" not in columns:
@@ -187,6 +193,18 @@ def init_db():
                 observed_at TEXT NOT NULL,
                 head_ids TEXT NOT NULL
             )
+        """)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS x_sync_identity (
+                id INTEGER PRIMARY KEY CHECK (id = 1), account TEXT NOT NULL
+            )
+        """)
+        # v0.2.0 stored the handle on individual bookmarks. Never guess between owners.
+        conn.execute("""
+            INSERT OR IGNORE INTO x_sync_identity (id, account)
+            SELECT 1, MIN(lower(x_bookmark_account)) FROM bookmarks
+            WHERE x_bookmark_account <> '' HAVING COUNT(DISTINCT lower(x_bookmark_account)) = 1
         """)
 
 
@@ -247,6 +265,25 @@ def migrate_category_names(conn):
             snapshot["category_id"] = category_id_for_name(conn, name.strip())
             conn.execute("UPDATE deleted_bookmarks SET bookmark_data = ? WHERE tweet_id = ?",
                          (json.dumps(snapshot, ensure_ascii=False), row["tweet_id"]))
+
+
+def import_links(links):
+    """Insert in a single transaction. Preserve the first URL, order and existing metadata."""
+    with database_session() as conn:
+        return conn.executemany("""
+            INSERT INTO bookmarks (tweet_id, url, source_order)
+            VALUES (?, ?, ?) ON CONFLICT(tweet_id) DO NOTHING
+        """, links).rowcount
+
+
+def get_bookmark_batch(ids):
+    if not ids:
+        return []
+    with database_session() as conn:
+        slots = ",".join("?" for _ in ids)
+        rows = conn.execute(f"SELECT * FROM bookmarks WHERE tweet_id IN ({slots})", ids)
+        by_id = {row["tweet_id"]: dict(row) for row in rows}
+    return [by_id[i] for i in ids if i in by_id]
 
 
 def save_bookmark(bookmark):
@@ -332,7 +369,7 @@ def get_bookmark_category_counts():
         """)}
 
 
-def update_metadata(tweet_id, metadata):
+def update_metadata(tweet_id, metadata, *, batch_failure=False):
     allowed_fields = {
         "text",
         "author_id",
@@ -348,6 +385,7 @@ def update_metadata(tweet_id, metadata):
         "media_type",
         "metadata_status",
         "metadata_error",
+        "metadata_skip_reason",
     }
 
     values_by_field = {field: value for field, value in metadata.items() if field in allowed_fields}
@@ -375,7 +413,13 @@ def update_metadata(tweet_id, metadata):
             """,
             values
         )
+        if batch_failure:
+            conn.execute("""
+                INSERT OR IGNORE INTO last_fetch_failures
+                SELECT tweet_id FROM bookmarks WHERE tweet_id = ? AND metadata_status = 'error'
+            """, (tweet_id,))
         if metadata.get("metadata_status") == "success":
+            conn.execute("DELETE FROM last_fetch_failures WHERE tweet_id = ?", (tweet_id,))
             classify_bookmark(conn, tweet_id)
 
 def get_bookmark_ids():
@@ -387,7 +431,7 @@ def remote_import_blocklist(conn, observed_at):
     return {
         row["tweet_id"] for row in conn.execute("""
             SELECT tweet_id FROM deleted_bookmarks
-            WHERE x_sync_status = 'pending'
+            WHERE x_sync_status IN ('pending', 'local_unavailable')
                OR (x_sync_status IN ('synced', 'removed_on_x', 'restored')
                    AND (unixepoch(?) IS NULL OR unixepoch(?) <= unixepoch(deleted_at)))
         """, (observed_at, observed_at))
@@ -397,6 +441,26 @@ def remote_import_blocklist(conn, observed_at):
 def get_remote_import_blocklist(observed_at):
     with database_session() as conn:
         return remote_import_blocklist(conn, observed_at)
+
+
+class SyncAccountError(ValueError):
+    pass
+
+
+def _library_account(conn):
+    owners = conn.execute("""
+        SELECT account FROM x_sync_identity
+        UNION SELECT lower(x_bookmark_account) FROM bookmarks WHERE x_bookmark_account <> ''
+        LIMIT 2
+    """).fetchall()
+    if len(owners) > 1:
+        raise SyncAccountError("此收藏库含多个 X 账号的记录，已暂停同步。请备份后使用单账号收藏库。")
+    return owners[0][0] if owners else None
+
+
+def library_account():
+    with database_session() as conn:
+        return _library_account(conn)
 
 
 def get_x_bookmark_sync_head():
@@ -410,7 +474,8 @@ def get_tracked_x_bookmarks():
         return {
             row["tweet_id"]: dict(row)
             for row in conn.execute("""
-                SELECT tweet_id, x_bookmark_account, author_username, x_post_unavailable_reason FROM bookmarks
+                SELECT tweet_id, x_bookmark_account, author_username,
+                       COALESCE(x_post_unavailable_reason, metadata_skip_reason) AS x_post_unavailable_reason FROM bookmarks
                 WHERE x_bookmark_rank IS NOT NULL
                 ORDER BY x_bookmark_rank, tweet_id
             """)
@@ -420,9 +485,10 @@ def get_tracked_x_bookmarks():
 def set_x_post_unavailable_reason(tweet_id, reason):
     with database_session() as conn:
         cursor = conn.execute("""
-            UPDATE bookmarks SET x_post_unavailable_reason = ?
+            UPDATE bookmarks SET x_post_unavailable_reason = ?,
+                metadata_skip_reason = CASE WHEN ? IS NULL THEN NULL ELSE metadata_skip_reason END
             WHERE tweet_id = ?
-        """, (reason, tweet_id))
+        """, (reason, reason, tweet_id))
         return bool(cursor.rowcount)
 
 
@@ -458,6 +524,12 @@ def update_x_bookmark_order(conn, tweet_ids, observed_at):
 def import_remote_bookmarks(tweet_ids, *, x_order=(), observed_at=None, sync_head=None, account=None):
     with database_session() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        if account:
+            account = account.lower()
+            owner = _library_account(conn)
+            if owner and owner != account:
+                raise SyncAccountError("X 账号与收藏库不匹配，请在专用 Chrome 中切回原账号。")
+            conn.execute("INSERT OR IGNORE INTO x_sync_identity VALUES (1, ?)", (account,))
         # Confirm again under the write lock. Trash can change after preview.
         blocked = remote_import_blocklist(conn, observed_at)
         rows = (
@@ -503,31 +575,46 @@ def get_all_bookmarks():
         return [dict(row) for row in rows]
 
 
-def get_fetch_candidates(retry=False, limit=None):
-    status = "error" if retry else "pending"
+SKIP_REASONS = frozenset({"deleted", "suspended"})
+FETCHABLE = """COALESCE(x_post_unavailable_reason,'') NOT IN ('deleted','suspended')
+               AND COALESCE(metadata_skip_reason,'') NOT IN ('deleted','suspended')"""
+
+
+def skip_reason(item):
+    for field in ("x_post_unavailable_reason", "metadata_skip_reason"):
+        if item.get(field) in SKIP_REASONS:
+            return item[field]
+
+
+def begin_fetch_round():
     with database_session() as conn:
-        rows = conn.execute("""
+        conn.execute("DELETE FROM last_fetch_failures")
+
+
+def get_fetch_candidates(retry=False, limit=None, *, last_only=False):
+    status = "error" if retry or last_only else "pending"
+    with database_session() as conn:
+        rows = conn.execute(f"""
             SELECT * FROM bookmarks
-            WHERE metadata_status = ?
+            WHERE metadata_status = ? AND {FETCHABLE}
+              AND (? = 0 OR tweet_id IN (SELECT tweet_id FROM last_fetch_failures))
             ORDER BY source_order ASC, imported_at DESC
             LIMIT ?
-        """, (status, -1 if limit is None else limit)).fetchall()
+        """, (status, int(last_only), -1 if limit is None else limit)).fetchall()
         return [dict(row) for row in rows]
 
 
 def get_metadata_counts():
     with database_session() as conn:
-        rows = conn.execute("""
-            SELECT metadata_status, COUNT(*) AS total
+        return dict(conn.execute(f"""
+            SELECT COUNT(*) FILTER (WHERE metadata_status = 'pending' AND {FETCHABLE}) AS pending,
+                   COUNT(*) FILTER (WHERE metadata_status = 'success') AS success,
+                   COUNT(*) FILTER (WHERE metadata_status = 'error' AND {FETCHABLE}) AS error,
+                   COUNT(*) FILTER (WHERE metadata_status = 'error' AND {FETCHABLE}
+                       AND tweet_id IN (SELECT tweet_id FROM last_fetch_failures)) AS last_failed,
+                   COUNT(*) FILTER (WHERE metadata_status != 'success' AND NOT ({FETCHABLE})) AS skipped
             FROM bookmarks
-            GROUP BY metadata_status
-        """).fetchall()
-        counts = {row["metadata_status"]: row["total"] for row in rows}
-        return {
-            "pending": counts.get("pending", 0),
-            "success": counts.get("success", 0),
-            "error": counts.get("error", 0)
-        }
+        """).fetchone())
 
 
 def bookmark_exists(tweet_id):
@@ -567,6 +654,14 @@ def init_deleted_db():
         """)
 
 
+def bookmark_owner(tweet_id):
+    with database_session() as conn:
+        row = conn.execute("SELECT x_bookmark_account FROM bookmarks WHERE tweet_id = ?", (tweet_id,)).fetchone()
+        if not row:
+            return None
+        return row["x_bookmark_account"] or _library_account(conn)
+
+
 def prepare_delete(tweet_id):
     """
     Save a complete snapshot before attempting to remove the X bookmark.
@@ -598,14 +693,14 @@ def prepare_delete(tweet_id):
         return True
 
 
-def finalize_delete(tweet_id):
+def finalize_delete(tweet_id, *, unavailable=None):
     """
-    Call only after X has confirmed that the bookmark was removed.
+    Only confirmed removals or explicit unavailability can leave the active library.
     Archive status and local removal happen in one SQLite transaction.
     """
     with database_session() as conn:
         row = conn.execute(
-            "SELECT tweet_id FROM deleted_bookmarks WHERE tweet_id = ?",
+            "SELECT bookmark_data FROM deleted_bookmarks WHERE tweet_id = ? AND x_sync_status = 'pending'",
             (tweet_id,)
         ).fetchone()
 
@@ -617,13 +712,23 @@ def finalize_delete(tweet_id):
             (tweet_id,)
         )
 
+        snapshot = row["bookmark_data"]
+        state = "synced"
+        if unavailable is not None:
+            if unavailable not in SKIP_REASONS:
+                raise ValueError("Unconfirmed unavailable post")
+            item = json.loads(snapshot)
+            if not item.get("metadata_skip_reason"):
+                item["x_post_unavailable_reason"] = unavailable
+            snapshot = json.dumps(item, ensure_ascii=False)
+            state = "local_unavailable"
         conn.execute("""
             UPDATE deleted_bookmarks
-            SET x_sync_status = 'synced',
+            SET x_sync_status = ?, bookmark_data = ?,
                 deleted_at = CURRENT_TIMESTAMP,
                 x_sync_error = ''
             WHERE tweet_id = ?
-        """, (tweet_id,))
+        """, (state, snapshot, tweet_id))
 
         return True
 

@@ -2,6 +2,8 @@
 
 [English](ROADMAP.en.md) · [安装](README.zh-CN.md) · [使用指南](GUIDE.md) · [更新记录](CHANGELOG.md)
 
+当前 main 已纳入 v0.2.1 源码改进。公开下载版本请以 Releases 为准。
+
 ## 当前重点
 
 以 v0.2.0 为基线，优先保证 Apple 芯片 Mac 在 macOS 26 上使用现有 Google Chrome 即可同步收藏。以下是验收目标，尚未全部完成。

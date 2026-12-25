@@ -2,6 +2,8 @@
 
 [简体中文](README.zh-CN.md) · [User guide](GUIDE.en.md) · [Installation & troubleshooting](README.en.md) · [Roadmap](ROADMAP.en.md) · [Changelog](CHANGELOG.md)
 
+**Source update** · The main branch includes the v0.2.1 development changes for safer sync, faster library loading and macOS 26 compatibility. Download links below still point to the published v0.2.0 release.
+
 Search your X bookmarks by keyword or author, group them into categories, and keep a local copy of fetched text and images.
 
 **[Download for Mac](https://github.com/flightlessness/x-bookmark-manager/releases/download/v0.2.0/X-Bookmark-Manager-0.2.0-mac-arm64.dmg)** · [SHA-256](https://github.com/flightlessness/x-bookmark-manager/releases/download/v0.2.0/X-Bookmark-Manager-0.2.0-mac-arm64.dmg.sha256) · [Python ZIP](https://github.com/flightlessness/x-bookmark-manager/releases/download/v0.2.0/X-Bookmark-Manager-0.2.0-python.zip) · [ZIP checksum](https://github.com/flightlessness/x-bookmark-manager/releases/download/v0.2.0/X-Bookmark-Manager-0.2.0-python.zip.sha256) · [All downloads](https://github.com/flightlessness/x-bookmark-manager/releases/tag/v0.2.0)

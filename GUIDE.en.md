@@ -2,6 +2,8 @@
 
 [简体中文](GUIDE.md) · [Download and install](README.en.md) · [Roadmap](ROADMAP.en.md) · [Changelog](CHANGELOG.md)
 
+**Main branch source note** · The v0.2.1 changes preserve bookmarks when removal cannot be confirmed. Confirmed unavailable posts can be moved to local trash only. X List sync is paused; local following groups remain available. The published v0.2.0 download follows its own version notes.
+
 ## Start here
 
 | Goal | In the Mac app |

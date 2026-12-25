@@ -9,6 +9,10 @@ let lastDeleteJobId;
 let watchedDeleteJobId;
 
 const bulkTools = document.getElementById("bulk-tools");
+const moreCards = document.getElementById("load-cards");
+// These IDs are fixed at render time. New sync results cannot enter a pending selection.
+const pendingCards = new Set(JSON.parse(document.getElementById("pending-cards")?.textContent || "[]"));
+let pendingSelected = false;
 if (bulkTools) {
     const selectAll = document.getElementById("select-all-bookmarks");
     const bulkDelete = document.getElementById("bulk-delete");
@@ -20,10 +24,11 @@ if (bulkTools) {
 
     function updateSelection() {
         const cards = choices();
-        const selected = cards.filter(input => input.checked).length;
-        selectAll.checked = selected > 0 && selected === cards.length;
-        selectAll.indeterminate = selected > 0 && selected < cards.length;
-        selectAll.disabled = bulkActionRunning || cards.length === 0;
+        const total = cards.length + pendingCards.size;
+        const selected = cards.filter(input => input.checked).length + (pendingSelected ? pendingCards.size : 0);
+        selectAll.checked = selected > 0 && selected === total;
+        selectAll.indeterminate = selected > 0 && selected < total;
+        selectAll.disabled = bulkActionRunning || total === 0;
         bulkDelete.disabled = bulkActionRunning || deleteJobRunning || selected === 0;
         document.querySelectorAll("form[data-background-delete] button").forEach(button => {
             button.disabled = bulkActionRunning || deleteJobRunning;
@@ -40,19 +45,80 @@ if (bulkTools) {
         updateSelection();
     }
 
-    choices().forEach(input => input.addEventListener("change", updateSelection));
+    const grid = document.getElementById("bookmark-grid");
+    grid.addEventListener("change", event => {
+        if (event.target.matches(".select-bookmark")) updateSelection();
+    });
     selectAll.addEventListener("change", () => {
+        pendingSelected = selectAll.checked;
         choices().forEach(input => { input.checked = selectAll.checked; });
         updateSelection();
     });
     updateSelection();
     bulkTools.addEventListener("delete-job-updated", updateSelection);
 
+    let revision = 0;
+    let cardObserver = null;
+    async function loadBatch() {
+        if (moreCards.disabled || !pendingCards.size) return;
+        const {limit, query, order, author, url} = moreCards.dataset;
+        const batch = [];
+        for (const id of pendingCards) {
+            batch.push(id);
+            if (batch.length === Number(limit)) break;
+        }
+        const body = new URLSearchParams({
+            csrf_token: bulkTools.dataset.csrf, q: query, category: bulkTools.dataset.category, author, order
+        });
+        batch.forEach(id => body.append("tweet_id", id));
+        moreCards.disabled = true;
+        cardObserver?.unobserve(moreCards);
+        const version = revision;
+        let loaded = false;
+        try {
+            const response = await fetch(url, {method: "POST", body, cache: "no-store", signal: AbortSignal.timeout(15000)});
+            if (!response.ok || response.redirected) throw new Error("Loading bookmarks failed");
+            const template = document.createElement("template");
+            template.innerHTML = await response.text();
+            if (version !== revision) return; // A move changed the requested cards. Retry on demand.
+            for (const card of template.content.querySelectorAll("[data-bookmark-id]")) {
+                const id = card.dataset.bookmarkId;
+                if (!pendingCards.has(id) || !batch.includes(id)) {
+                    card.remove();
+                    continue;
+                }
+                card.querySelector(".select-bookmark").checked = pendingSelected;
+            }
+            batch.forEach(id => pendingCards.delete(id));
+            grid.append(template.content);
+            setRunning(bulkActionRunning);
+            showResultCount();
+            moreCards.textContent = uiText("加载更多收藏", "Load more bookmarks");
+            loaded = true;
+        } catch {
+            moreCards.textContent = uiText("加载失败，点击重试", "Loading failed. Try again");
+        } finally {
+            moreCards.disabled = false;
+            if (loaded && pendingCards.size) cardObserver?.observe(moreCards);
+        }
+    }
+
+    if (moreCards) {
+        moreCards.addEventListener("click", loadBatch);
+        if ("IntersectionObserver" in window) {
+            cardObserver = new IntersectionObserver(entries => {
+                if (entries.some(entry => entry.isIntersecting)) loadBatch();
+            }, {rootMargin: "800px"});
+            cardObserver.observe(moreCards);
+        }
+    }
+
     moveForm?.addEventListener("submit", async event => {
         event.preventDefault();
         if (bulkActionRunning || moveSelected.disabled) return;
 
         const formData = new FormData(moveForm);
+        if (pendingSelected) pendingCards.forEach(id => formData.append("tweet_id", id));
         const destination = formData.get("destination");
         const destinationName = moveForm.elements.destination.selectedOptions[0].textContent.trim();
         setRunning(true);
@@ -69,6 +135,9 @@ if (bulkTools) {
 
             const moved = new Set(result.moved_ids);
             const leavesView = bulkTools.dataset.category && bulkTools.dataset.category !== destination;
+            revision++;
+            pendingSelected = false;
+            if (leavesView) moved.forEach(id => pendingCards.delete(id));
             const cards = Array.from(document.querySelectorAll("[data-bookmark-id]"));
             const remaining = leavesView ? cards.filter(card => !moved.has(card.dataset.bookmarkId)) : cards;
             const toolbarBottom = bulkTools.getBoundingClientRect().bottom;
@@ -134,18 +203,19 @@ if (bulkTools) {
     }
 
     bulkDelete.addEventListener("click", () => {
-        const selected = choices().filter(input => input.checked);
+        const selected = choices().filter(input => input.checked).map(input => input.value);
+        if (pendingSelected) pendingCards.forEach(id => selected.push(id));
         const author = bulkTools.dataset.author;
         const scope = author ? ` ${author} 的 ` : " ";
-        submitDeletion(selected.map(input => input.value),
+        submitDeletion(selected,
             uiText(`从 X 取消${scope}${selected.length} 条选中的收藏？成功项会移入本地回收站。`, `Remove ${selected.length} selected bookmarks${author ? ' from ' + author : ''} from X? Confirmed removals will move to local trash.`));
     });
 
-    document.querySelectorAll("form[data-background-delete]").forEach(form => {
-        form.addEventListener("submit", event => {
-            event.preventDefault();
-            submitDeletion([form.elements.tweet_id.value], form.dataset.confirm);
-        });
+    grid.addEventListener("submit", event => {
+        const form = event.target;
+        if (!form.matches("form[data-background-delete]")) return;
+        event.preventDefault();
+        submitDeletion([form.elements.tweet_id.value], form.dataset.confirm);
     });
 }
 
@@ -174,8 +244,10 @@ async function refreshDeleteStatus() {
         }
         lastDeleteJobId = job.id;
         const resolved = job.resolved_ids.length;
+        const local = job.local_removed || 0;
+        const absent = resolved - job.removed - local;
         const failed = job.status === "failed";
-        const remaining = job.total - resolved - Number(failed);
+        const remaining = job.total - resolved - Number(Boolean(job.failed_id));
         deleteJobPanel.hidden = false;
         deleteJobError.hidden = !failed;
         if (failed) {
@@ -184,8 +256,8 @@ async function refreshDeleteStatus() {
         const summary = deleteJobRunning
             ? uiText(`已处理 ${resolved} / ${job.total} 条。可以离开此页，Mac 会继续处理。`, `Processed ${resolved} / ${job.total}. You can leave this page while your Mac continues.`)
             : uiText(
-                `${failed ? "取消收藏已停止。" : "取消收藏完成。"}成功 ${job.removed} 条，已不在本地 ${resolved - job.removed} 条，未处理 ${remaining} 条。`,
-                `${failed ? "Removal stopped." : "Removal complete."} Removed: ${job.removed}. Already absent locally: ${resolved - job.removed}. Unprocessed: ${remaining}.`
+                `${failed ? "取消收藏已停止。" : "取消收藏完成。"}已核对取消 ${job.removed} 条，仅本地移除 ${local} 条，已不在本地 ${absent} 条，未处理 ${remaining} 条。`,
+                `${failed ? "Removal stopped." : "Removal complete."} Removed: ${job.removed}. Local only: ${local}. Already absent locally: ${absent}. Unprocessed: ${remaining}.`
             );
         if (deleteJobStatus.textContent !== summary) deleteJobStatus.textContent = summary;
 
@@ -211,6 +283,7 @@ async function refreshDeleteStatus() {
 
 function applyDeletedBookmarks(job) {
     const resolved = new Set(job.resolved_ids);
+    resolved.forEach(id => pendingCards.delete(id));
     document.querySelectorAll("[data-bookmark-id]").forEach(card => {
         if (resolved.has(card.dataset.bookmarkId)) card.remove();
     });
@@ -222,8 +295,9 @@ function applyDeletedBookmarks(job) {
 }
 
 function showResultCount() {
-    const count = document.querySelectorAll(".select-bookmark").length;
-    document.getElementById("visible-bookmark-count").textContent = uiText(`${count} 条显示结果`, `${count} results`);
+    const count = document.querySelectorAll(".select-bookmark").length + pendingCards.size;
+    if (moreCards) moreCards.hidden = pendingCards.size === 0;
+    document.getElementById("visible-bookmark-count").textContent = uiText(`${count} 条显示结果`, count === 1 ? "1 result" : `${count} results`);
     document.getElementById("empty-bookmarks").hidden = count !== 0;
 }
 

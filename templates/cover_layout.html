@@ -1,11 +1,13 @@
 <script>
+function sizeBookmarkCover(cover) {
+    if (cover.naturalHeight > 0 && cover.naturalWidth > cover.naturalHeight) {
+        cover.closest(".card")?.classList.add("landscape-cover");
+    }
+}
+document.addEventListener("load", event => {
+    if (event.target.matches?.(".grid img.cover")) sizeBookmarkCover(event.target);
+}, true);
 for (const cover of document.querySelectorAll(".grid img.cover")) {
-    const sizeCard = () => {
-        if (cover.naturalHeight > 0 && cover.naturalWidth > cover.naturalHeight) {
-            cover.closest(".card").classList.add("landscape-cover");
-        }
-    };
-    if (cover.complete) sizeCard();
-    else cover.addEventListener("load", sizeCard, { once: true });
+    if (cover.complete) sizeBookmarkCover(cover);
 }
 </script>

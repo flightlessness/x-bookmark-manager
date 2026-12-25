@@ -2,6 +2,7 @@
 from contextlib import closing
 from enum import IntEnum
 import os
+import plistlib
 from pathlib import Path
 import sqlite3
 import sys
@@ -24,6 +25,9 @@ class Status(IntEnum):
     DATA = 13
     CHROME_START = 14
     SERVER = 15
+    PROFILE_BUSY = 16
+    DISCONNECTED = 17
+    DATABASE = 18
 
 
 def library_ready(url):
@@ -67,6 +71,8 @@ def check_runtime(data, lang, live):
         except (OSError, RuntimeError, SystemExit):
             return Status.SERVER
     client = app.app.test_client()
+    if client.get("/following/lists").status_code != 404:
+        raise RuntimeError("List sync is not disabled")
     if marker not in client.get("/").get_data(as_text=True):
         raise RuntimeError("Language check failed")
     for path in ("/sync", "/following", "/trash", "/static/bookmark-theme.css"):
@@ -76,6 +82,8 @@ def check_runtime(data, lang, live):
     response = client.post("/import-notes", data={"notes": link + " " + link})
     if response.status_code != 200 or database.count_bookmarks() != 1:
         raise RuntimeError("Local import check failed")
+    if live:
+        print("CHROME_FOUND" if start.find_chrome() else "CHROME_MISSING", flush=True)
     print("OK", lang, flush=True)
     return Status.OK
 
@@ -113,18 +121,42 @@ def launch(data, mode, lang):
                 return Status.CHROME_MISSING
             from playwright.sync_api import Error, sync_playwright
 
+            ready = False
+
             def status(message, **info):
-                if info.get("ready") and info.get("url"):
+                nonlocal ready
+                if info.get("ready") and info.get("url") and not ready:
                     print("URL " + info["url"], flush=True)
+                    ready = True
+                if info.get("page_error"):
+                    print("PAGE_ERROR", flush=True)
+                elif info.get("ready") and not info.get("quitting"):
+                    print("PAGE_READY", flush=True)
 
             launcher.CHROME = chrome
             launcher.notify = status
             with (start.RUNTIME / "launcher.log").open("a", encoding="utf-8") as log:
                 try:
                     launcher.run(root, start.RUNTIME, log, Error, sync_playwright, translate=start.console)
-                except (Error, RuntimeError, OSError, SystemExit):
-                    return Status.CHROME_START
+                except launcher.ChromeProfileBusy:
+                    return Status.PROFILE_BUSY
+                except SystemExit:
+                    return Status.SERVER
+                except (Error, RuntimeError, OSError):
+                    return Status.DISCONNECTED if ready else Status.CHROME_START
         return Status.OK
+
+
+def library_directory():
+    # Match the native launcher's Show data folder, even if the app is renamed.
+    info = root.parents[1] / "Info.plist"
+    name = "X Bookmark Manager"
+    if info.is_file():
+        with info.open("rb") as source:
+            name = plistlib.load(source)["CFBundleName"]
+        if name not in {"X Bookmark Manager", "X Bookmark Manager Dev"}:
+            raise ValueError("Unexpected application name")
+    return Path.home() / "Library/Application Support" / name
 
 
 def run(mode, lang):
@@ -135,8 +167,12 @@ def run(mode, lang):
             # Never open the user's real library or profile during diagnostics.
             with TemporaryDirectory(prefix="xbm-check-") as folder:
                 return launch(Path(folder), mode, lang)
-        return launch(Path.home() / "Library/Application Support/X Bookmark Manager", mode, lang)
-    except (OSError, sqlite3.Error):
+        return launch(library_directory(), mode, lang)
+    except sqlite3.DatabaseError as exc:
+        if getattr(exc, "sqlite_errorcode", None) in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+            return Status.DATABASE
+        return Status.DATA
+    except OSError:
         return Status.DATA
 
 

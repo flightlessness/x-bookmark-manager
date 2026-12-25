@@ -35,7 +35,7 @@ from scripts.diagnostics.bookmark_sync_diagnostic import (
 from x_web import XResultUnknown, XWebError
 
 from database import (
-    init_db, count_bookmarks, save_bookmark,
+    init_db, count_bookmarks,
     get_all_bookmarks, bookmark_exists,
     update_metadata, get_fetch_candidates,
     get_metadata_counts,
@@ -91,10 +91,28 @@ LAN_ACCESS_PASSWORD = os.getenv("X_BOOKMARK_LAN_PASSWORD", "").strip()
 LISTEN_HOST = "0.0.0.0" if LAN_ACCESS_PASSWORD else "127.0.0.1"
 install_lan_access(app, LAN_ACCESS_PASSWORD, lan_password_required)
 
+LIST_SYNC_ENABLED = False
+
+
+@app.before_request
+def configure_request():
+    # 50,000 URL-encoded IDs exceed Flask's default form limit. Keep other endpoints bounded.
+    if request.endpoint in {"move_bookmarks_to_category", "start_delete_bookmarks", "import_notes"}:
+        request.max_content_length = request.max_form_memory_size = 4 * 1024 * 1024
+    if LIST_SYNC_ENABLED:
+        return
+    if (request.endpoint in {"following_lists", "following_list_preview", "following_list_action"}
+            or (request.endpoint == "connect" and request.args.get("purpose") == "lists")
+            or (request.endpoint == "callback" and session.get("oauth_lists"))):
+        abort(404)
+
+
 init_db()
-x_list_sync.recover_interrupted()
+if LIST_SYNC_ENABLED:
+    x_list_sync.recover_interrupted()
 
 # 单进程后台任务状态。收藏内容仍逐条写入 SQLite，因此中途停止也不会丢失已完成结果。
+shutdown_requested = threading.Event()
 fetch_lock = threading.Lock()
 fetch_resume_event = threading.Event()
 fetch_resume_event.set()
@@ -114,6 +132,15 @@ fetch_state = {
 }
 
 
+def request_shutdown():
+    """Drain the current operation without resuming a paused batch."""
+    with fetch_lock:
+        shutdown_requested.set()
+        if fetch_state["status"] in {"running", "paused"}:
+            fetch_state["status"] = "stopping"
+        fetch_resume_event.set()
+
+
 def get_fetch_state():
     with fetch_lock:
         state = dict(fetch_state)
@@ -126,6 +153,37 @@ def get_fetch_state():
     return state
 
 
+class PostUnavailable(Exception):
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__("原帖已删除，已停止重试。" if reason == "deleted" else "作者账号已封禁，已停止重试。")
+
+
+@app.template_filter("fetch_error")
+def fetch_error(error):
+    # Older libraries stored the requests error string.
+    raw = str(error or "未知错误")
+    code = getattr(getattr(error, "response", None), "status_code", None)
+    legacy = re.match(r"^(401|404|429) Client Error\b", raw)
+    if legacy:
+        code = int(legacy[1])
+    return {
+        401: "401 · FxTwitter 无权读取，帖子可能是私密的。",
+        404: "404 · FxTwitter 未找到帖子，暂时无法确认是否已删除。",
+        429: "429 · FxTwitter 限流，请稍后重试。",
+    }.get(code, raw[:300])
+
+
+def record_fetch_failure(tweet_id, exc, *, batch=False):
+    message = fetch_error(exc)
+    update_metadata(tweet_id, {
+        "metadata_status": "error",
+        "metadata_error": message,
+        "metadata_skip_reason": exc.reason if isinstance(exc, PostUnavailable) else None,
+    }, batch_failure=batch)
+    return message
+
+
 def fetch_one_metadata(item):
     tweet_id = item["tweet_id"]
     api_url = f"https://api.fxtwitter.com/2/status/{tweet_id}"
@@ -133,13 +191,25 @@ def fetch_one_metadata(item):
     response = requests.get(
         api_url,
         headers={"User-Agent": "Mozilla/5.0 XBookmarkManager/1.0"},
-        timeout=25
+        timeout=(5, 15)
     )
+    try:
+        data = response.json()
+    except ValueError:
+        response.raise_for_status()
+        raise ValueError("接口没有返回有效的 Post 信息") from None
+    status = data.get("status") if isinstance(data, dict) else None
+    # Only the focal post counts. Quotes and thread entries can have their own tombstones.
+    if (isinstance(status, dict) and status.get("type") == "tombstone"
+            and status.get("reason") in database.SKIP_REASONS
+            and status.get("provider", "twitter") == "twitter"
+            and str(status.get("id", tweet_id)) == tweet_id
+            and getattr(response, "status_code", 200) in (200, 401, 404)):
+        raise PostUnavailable(status["reason"])
     response.raise_for_status()
-
-    data = response.json()
-    status = data.get("status")
-    if not isinstance(status, dict):
+    if isinstance(data, dict) and data.get("code") in (401, 404, 429):
+        raise ValueError(fetch_error(f"{data['code']} Client Error"))
+    if not isinstance(status, dict) or not status or status.get("type") == "tombstone":
         raise ValueError("接口没有返回有效的 Post 信息")
 
     author = status.get("author") or {}
@@ -183,7 +253,8 @@ def fetch_one_metadata(item):
         "thumbnail_url": thumbnail_url,
         "media_type": media_type,
         "metadata_status": "success",
-        "metadata_error": ""
+        "metadata_error": "",
+        "metadata_skip_reason": None,
     }
 
     # 只有 API 实际返回非空内容时，才更新 Article 字段。
@@ -196,32 +267,55 @@ def fetch_one_metadata(item):
         update_data["article_cover_url"] = article_cover_url
 
     update_metadata(tweet_id, update_data)
-    cache_image(article_cover_url or thumbnail_url)
-    cache_image(update_data["author_avatar"])
+    if not shutdown_requested.is_set():
+        cache_image(article_cover_url or thumbnail_url)
+    if not shutdown_requested.is_set():
+        cache_image(update_data["author_avatar"])
 
 
 def fetch_worker(candidate_items):
     try:
         # candidate_items 是启动时的固定快照，失败项不会在同一轮里被无限重复请求。
+        offline_errors = 0
+        database.begin_fetch_round()
         for item in candidate_items:
             fetch_resume_event.wait()
             tweet_id = item["tweet_id"]
             with fetch_lock:
-                if fetch_state["status"] == "stopping":
+                if shutdown_requested.is_set():
+                    fetch_state.update(status="idle", current_id="", finished_at=time.time())
                     return
                 fetch_state["current_id"] = tweet_id
                 fetch_state["message"] = StatusMessage('正在获取 {tweet_id}', tweet_id=tweet_id)
             try:
-                fetch_one_metadata(item)
+                # A full sync may have reclassified an item while this batch was paused.
+                current = database.get_bookmark_batch([tweet_id])
+                if not current or database.skip_reason(current[0]):
+                    with fetch_lock:
+                        fetch_state["processed"] += 1
+                    continue
+                fetch_one_metadata(current[0])
+                offline_errors = 0
                 with fetch_lock:
                     fetch_state["success"] += 1
             except Exception as exc:
-                update_metadata(tweet_id, {
-                    "metadata_status": "error",
-                    "metadata_error": str(exc)[:300]
-                })
+                # Leave unattempted items pending instead of turning a network
+                # outage into hundreds of failed records.
+                offline = isinstance(exc, (requests.ConnectionError, requests.Timeout))
+                offline_errors = offline_errors + 1 if offline else 0
+                response = getattr(exc, "response", None)
+                limited = getattr(response, "status_code", None) == 429
+                record_fetch_failure(tweet_id, exc, batch=True)
                 with fetch_lock:
                     fetch_state["failed"] += 1
+                if limited or offline_errors >= 3:
+                    with fetch_lock:
+                        queued_sync_metadata.clear()
+                        fetch_state["processed"] += 1
+                        fetch_state.update(status="error", current_id="", finished_at=time.time(),
+                                           message="帖子补全暂时受限，请稍后继续。" if limited else
+                                                   "连续连接失败，已停止补全。请检查网络后继续。")
+                    return
             with fetch_lock:
                 fetch_state["processed"] += 1
                 fetch_state["message"] = StatusMessage('已处理 {processed} / {total} 条', processed=fetch_state["processed"], total=fetch_state["total"])
@@ -264,7 +358,7 @@ def start_metadata_task(candidates, retry=False):
 
 
 def start_queued_metadata():
-    if not queued_sync_metadata or fetch_state["status"] in ACTIVE_FETCH_STATUSES:
+    if shutdown_requested.is_set() or not queued_sync_metadata or fetch_state["status"] in ACTIVE_FETCH_STATUSES:
         return
     candidates = [
         item for item in get_fetch_candidates() if item["tweet_id"] in queued_sync_metadata
@@ -458,12 +552,12 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 <div class="panel">
     <h1>{{ tr('X 收藏管理器') }}</h1>
     {% if config.get("LOCAL_ORGANIZE") %}
-    <p class="notice">{{ tr('本地整理模式 ·') }} <a href="#import-notes">{{ tr('粘贴帖子链接') }}</a> {{ tr('即可导入。要同步或取消 X 收藏，请退出后选择模式 2。') }}</p>
+    <p class="notice">{{ tr('本地整理模式 ·') }} <a href="#import-notes">{{ tr('粘贴帖子链接') }}</a> {{ tr('即可导入。要同步或取消 X 收藏，请切换到专用 Chrome。') }}</p>
     <style>#bulk-delete, form[data-background-delete] { display: none !important; }</style>
     {% else %}
     <p class="muted">{{ tr('把散落的收藏，变成自己的视觉化知识库。') }}</p>
     {% endif %}
-    <p><a href="{{ url_for('following_home') }}">{{ tr('我的关注') }}</a> · <a href="{{ url_for('following_lists') }}">{{ tr('X List 同步') }}</a> · <a href="/trash" style="color:var(--link); text-decoration:none; font-size:14px;">{{ tr('打开回收站 ↗') }}</a>{% if not config.get("LOCAL_ORGANIZE") %} · <a href="{{ url_for('sync_home') }}">{{ tr('同步 X 收藏') }}</a>{% endif %}</p>
+    <p><a href="{{ url_for('following_home') }}">{{ tr('我的关注') }}</a> · <a href="/trash" style="color:var(--link); text-decoration:none; font-size:14px;">{{ tr('打开回收站 ↗') }}</a>{% if not config.get("LOCAL_ORGANIZE") %} · <a href="{{ url_for('sync_home') }}">{{ tr('同步 X 收藏') }}</a>{% endif %}</p>
     {% include 'following_groups.html' %}
     {% if phone_access %}
     <details id="phone-access"{% if request.args.get('phone_access') == '1' %} open{% endif %}>
@@ -489,6 +583,7 @@ button:disabled { opacity: .45; cursor: not-allowed; }
         <span>{{ tr('已获取信息：') }}{{ metadata.success }}</span>
         <span>{{ tr('待获取：') }}{{ metadata.pending }}</span>
         <span>{{ tr('获取失败：') }}{{ metadata.error }}</span>
+        {% if metadata.skipped %}<span>{{ tr('已停止重试：') }}{{ metadata.skipped }}</span>{% endif %}
     </div>
     {% if x_oauth_status == "active" %}<p class="muted">{{ tr('✓ X OAuth 令牌在有效期内') }}</p>
     {% elif x_oauth_status == "expired" %}<p class="muted">{{ tr('X OAuth 令牌已过期') }}</p>
@@ -503,9 +598,8 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 
     <div class="fetch-controls">
         <button id="startBtn" onclick="startFetch(false)">{{ tr('开始自动获取') }}</button>
-        {% if metadata.error > 0 %}
-        <button class="secondary" id="retryBtn" onclick="startFetch(true)">{{ tr('自动重试失败项') }}</button>
-        {% endif %}
+        <button class="secondary" id="lastRetryBtn" onclick="startFetch('last')" {% if not metadata.last_failed %}hidden{% endif %}>{{ tr('重试上一轮失败项') }}（{{ metadata.last_failed }}）</button>
+        <button class="secondary" id="retryBtn" onclick="startFetch(true)" {% if not metadata.error %}hidden{% endif %}>{{ tr('重试全部失败项') }}（{{ metadata.error }}）</button>
         <button class="secondary" id="pauseBtn" onclick="pauseFetch()" disabled>{{ tr('暂停') }}</button>
         <button class="secondary" id="resumeBtn" onclick="resumeFetch()" disabled>{{ tr('继续') }}</button>
     </div>
@@ -530,7 +624,7 @@ button:disabled { opacity: .45; cursor: not-allowed; }
         <span style="font-size:13px; color:var(--link); white-space:nowrap;">{{ tr('展开 / 收起 ▾') }}</span>
     </summary>
     <p class="muted">
-        {{ tr('删除、私密或暂时无法访问的帖子也可能出现在这里。可单条重试，也可使用上方的自动重试。') }}
+        {{ tr('上一轮仅包含最近一次批量获取中仍然失败的帖子。已明确删除或封禁的帖子不再重试。') }}
     </p>
     {{ order_button('failed-bookmarks') }}
     <div id="failed-bookmarks">
@@ -541,7 +635,7 @@ button:disabled { opacity: .45; cursor: not-allowed; }
             {{ tr('最近失败：') }}{% if item.metadata_failed_at %}<time datetime="{{ item.metadata_failed_at }}">{{ item.metadata_failed_at | local_datetime }}</time>{% else %}{{ tr('时间未记录') }}{% endif %}
         </div>
         <div style="font-size:13px; color:var(--amber); margin-bottom:8px; overflow-wrap:anywhere;">
-            {{ tr('失败原因：') }}{{ tr(item.metadata_error or '未知错误') }}
+            {{ tr('失败原因：') }}{{ tr(item.metadata_error | fetch_error) }}
         </div>
         <div style="display:flex; flex-wrap:wrap; gap:14px; align-items:center;">
             <a {{ x_post_attrs(item) }} style="color:var(--link); font-size:13px;">{{ tr('打开原帖 ↗') }}</a>
@@ -577,7 +671,7 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 <div class="panel" id="my-bookmarks">
     <div class="topline">
         <h2>{{ tr('我的收藏') }}</h2>
-        <span class="muted small" id="visible-bookmark-count">{{ bookmarks|length }} {{ tr('条显示结果') }}</span>
+        <span class="muted small" id="visible-bookmark-count">{{ result_count }} {{ unit(result_count, '条显示结果') }}</span>
         {{ order_link(url_for('index', q=query or none, author=selected_author.key if selected_author else none,
                              category=selected_category or none, manage_categories=1 if manage_categories else none,
                              order=none if order else 'reverse', _anchor='my-bookmarks'), order) }}
@@ -629,89 +723,18 @@ button:disabled { opacity: .45; cursor: not-allowed; }
         <button class="danger" id="bulk-delete" type="button" disabled>{{ tr('取消选中的收藏') }}</button>
         <span id="bulk-status" role="status"></span>
     </div>
-    <div class="grid">
-        {% for item in bookmarks %}
-        <article class="card" data-bookmark-id="{{ item.tweet_id }}" data-category="{{ item.category_id or 'uncategorized' }}">
-            <label class="select-card"><input type="checkbox" class="select-bookmark" value="{{ item.tweet_id }}"{% if categories %} name="tweet_id" form="move-bookmarks-form"{% endif %}> {{ tr('选中此帖') }}</label>
-            {% if item.article_cover_url or item.thumbnail_url %}
-                <a {{ x_post_attrs(item) }}>
-                    <img class="cover" src="{{ (item.article_cover_url or item.thumbnail_url) | local_image }}" alt="{{ tr('Post 封面') }}" loading="lazy">
-                </a>
-            {% else %}
-                <div class="no-cover">
-                    {% if item.metadata_status == 'error' %}{{ tr('暂时无法获取封面') }}
-                    {% elif item.metadata_status == 'pending' %}{{ tr('尚未获取封面') }}
-                    {% else %}{{ tr('此 Post 没有封面图片') }}{% endif %}
-                </div>
-            {% endif %}
-            <div class="card-body">
-                <div class="author">
-                    {% set author_group = author_by_post.get(item.tweet_id) %}
-                    {% if author_group %}
-                    <a class="author-avatar-link" href="{{ url_for('index', author=author_group.key, order=order, _anchor='my-bookmarks') }}"
-                       aria-label="{{ tr('查看') }} {{ author_group.label }} {{ tr('的全部收藏') }}">
-                    {% endif %}
-                    {% if item.author_avatar %}
-                        <img class="avatar" src="{{ item.author_avatar | local_image }}" alt="{{ tr('作者头像') }}" loading="lazy">
-                    {% else %}<div class="avatar"></div>{% endif %}
-                    {% if author_group %}</a>{% endif %}
-                    <div class="author-info">
-                        <div class="author-name">{{ item.author_name or tr('未知作者') }}</div>
-                        <div class="username">
-                            {% if item.author_username %}@{{ item.author_username }}
-                            {% else %}{{ tr('作者信息尚未获取') }}{% endif %}
-                            {% if author_group and author_group.key[3:] in following_ids and author_group.key.startswith('id:') %}
-                            · <a href="{{ url_for('following_home', account=author_group.key[3:], scope='all', _anchor='accounts') }}">{{ tr('关注记录') }}</a>
-                            {% endif %}
-                        </div>
-                    </div>
-                </div>
-                {% if item.article_title %}
-                <div class="article-title">
-                    <strong>{{ item.article_title }}</strong>
-                </div>
-                {% endif %}
-                {{ post_text(item, tr("尚未获取 Post 正文，点击下方链接查看原帖。")) }}
-                {% if categories %}
-                <details class="card-category">
-                    <summary>{{ tr('分类 ·') }} {{ category_names.get(item.category_id, tr('未分类')) }}</summary>
-                    <form class="category-form" action="{{ url_for('move_bookmarks_to_category') }}" method="post">
-                        {{ category_view_fields() }}
-                        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                        <input type="hidden" name="tweet_id" value="{{ item.tweet_id }}">
-                        <select name="destination" aria-label="{{ tr('移动此帖到分类') }}">
-                            {{ category_options(categories, item.category_id) }}
-                        </select>
-                        <button class="secondary" type="submit">{{ tr('移动') }}</button>
-                    </form>
-                </details>
-                {% endif %}
-                <div class="card-footer">
-                    <a {{ x_post_attrs(item) }}>{{ tr('在 X 查看原帖 ↗') }}</a>
-                    {{ x_post_web_fallback(item) }}
-                    <span class="small">
-                        {% if item.content_type %}{{ tr(content_type_names[item.content_type]) }}
-                        {% else %}#{{ item.source_order or item.tweet_id }}{% endif %}
-                    </span>
-                    <form action="/delete-bookmark" method="post"
-                          data-background-delete
-                          data-confirm="{{ tr('确定要从 X 取消收藏这条帖子吗？此操作会同步影响你的 X 账号。') }}"
-                          style="margin:0; flex-shrink:0;">
-                        <input type="hidden" name="tweet_id"
-                               value="{{ item.tweet_id }}">
-                        <input type="hidden" name="csrf_token"
-                               value="{{ csrf_token }}">
-                        {{ category_view_fields() }}
-                        <button type="submit" disabled
-                                style="background:var(--danger); margin:0; padding:7px 12px; font-size:12px;">
-                            {{ tr('取消收藏') }}
-                        </button>
-                    </form>
-                </div>
-            </div>
-        </article>
-        {% endfor %}
+    <div class="grid" id="bookmark-grid">
+        {% include 'bookmark_cards.html' %}
     </div>
+    {% if pending_cards %}
+    <script type="application/json" id="pending-cards">{{ pending_cards | tojson }}</script>
+    <div style="text-align:center">
+        <button type="button" class="secondary" id="load-cards"
+                data-url="{{ url_for('bookmark_cards') }}" data-limit="{{ card_limit }}"
+                data-query="{{ query }}" data-order="{{ order or '' }}"
+                data-author="{{ selected_author.key if selected_author else '' }}">{{ tr('加载更多收藏') }}</button>
+    </div>
+    {% endif %}
     {% endif %}
     <p id="empty-bookmarks" class="muted"{% if bookmarks %} hidden{% endif %}>{{ tr('没有找到收藏。') }}</p>
 </div>
@@ -757,7 +780,7 @@ async function resumeFetch() {
 }
 
 function refreshAfterMetadata() {
-    if (bookmarkFormSubmitting) return;
+    if (bookmarkFormSubmitting || bulkTools?.classList.contains("has-selection")) return;
     if (bookmarkDialogPending) {
         bookmarkDialog.addEventListener("close", () => setTimeout(refreshAfterMetadata, 0), {once: true});
     } else if (bulkActionRunning) {
@@ -794,8 +817,15 @@ async function updateProgress() {
             if (!progressTimer) progressTimer = setInterval(updateProgress, 900);
         }
         document.getElementById("startBtn").disabled = active;
-        const retryBtn = document.getElementById("retryBtn");
-        if (retryBtn) retryBtn.disabled = active;
+        for (const [id, label, count] of [
+            ["lastRetryBtn", uiText("重试上一轮失败项", "Retry last batch failures"), state.counts.last_failed],
+            ["retryBtn", uiText("重试全部失败项", "Retry all failures"), state.counts.error],
+        ]) {
+            const btn = document.getElementById(id);
+            btn.disabled = active;
+            btn.hidden = !count;
+            btn.textContent = label + " (" + count + ")";
+        }
         document.getElementById("pauseBtn").disabled = state.status !== "running";
         document.getElementById("resumeBtn").disabled = state.status !== "paused";
 
@@ -1058,12 +1088,15 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 
             <div class="card-body">
                 <div class="author">
+                    {% set profile = x_profile_url(item) %}
+                    {% if profile %}<a class="author-avatar-link" href="{{ profile }}" target="_blank" rel="noopener noreferrer" aria-label="{{ tr('打开 X 主页') }}">{% endif %}
                     {% if item.author_avatar %}
                     <img class="avatar" src="{{ item.author_avatar | local_image }}"
                          alt="{{ tr('作者头像') }}" loading="lazy">
                     {% else %}
                     <div class="avatar"></div>
                     {% endif %}
+                    {% if profile %}</a>{% endif %}
 
                     <div class="author-info">
                         <div class="author-name">
@@ -1093,6 +1126,8 @@ button:disabled { opacity: .45; cursor: not-allowed; }
                         {{ tr('同步状态：') }}
                         {% if item.x_sync_status == 'synced' %}
                             <span class="status synced">{{ tr('已同步取消 X 收藏') }}</span>
+                        {% elif item.x_sync_status == 'local_unavailable' %}
+                            <span class="status">{{ tr('仅本地移除 · 原帖已删除或作者已封禁') }}</span>
                         {% elif item.x_sync_status == 'removed_on_x' %}
                             <span class="status synced">{{ tr('已在 X 取消收藏') }}</span>
                         {% elif item.x_sync_status == 'unknown' %}
@@ -1236,6 +1271,19 @@ def local_image(url):
 
 
 @app.template_global()
+def x_profile_url(item):
+    handle = (item.get("author_username") or item.get("username") or "").strip().removeprefix("@")
+    if not re.fullmatch(r"[A-Za-z0-9_]{1,15}", handle):
+        post = re.match(r"https?://(?:(?:www|mobile)\.)?(?:x\.com|twitter\.com)/([A-Za-z0-9_]{1,15})/status/([0-9]+)(?:[/?#]|$)",
+                        item.get("url") or "", re.I)
+        handle = post[1] if post and post[2] == str(item.get("tweet_id")) else ""
+    if handle and handle.lower() != "i":
+        return "https://x.com/" + handle
+    uid = str(item.get("author_id") or item.get("user_id") or "")
+    return "https://x.com/intent/user?user_id=" + uid if re.fullmatch("[0-9]{1,20}", uid) else ""
+
+
+@app.template_global()
 def x_post_web_url(item):
     tweet_id = str(item["tweet_id"])
     if not re.fullmatch(r"[0-9]+", tweet_id):
@@ -1270,6 +1318,33 @@ def list_order(values):
     return "reverse" if values.get("order") == "reverse" else None
 
 
+CARD_BATCH = 48
+
+
+@app.post("/bookmark-cards")
+def bookmark_cards():
+    # The client supplies a bounded slice of the original filtered order.
+    # New sync results must never shift the selection during a bulk action.
+    if not form_csrf_valid():
+        abort(400)
+    ids = request.form.getlist("tweet_id")
+    if not 1 <= len(ids) <= CARD_BATCH or not all(i.isascii() and i.isdigit() for i in ids):
+        abort(400)
+    cards = database.get_bookmark_batch(list(dict.fromkeys(ids)))
+    categories = get_bookmark_categories()
+    groups = bookmark_author_groups(cards)
+    author = request.form.get("author")
+    return render_template(
+        "bookmark_cards.html", bookmarks=cards, order=list_order(request.form),
+        query=request.form.get("q", ""), selected_author={"key": author} if author else None,
+        selected_category=request.form.get("category", ""), categories=categories,
+        category_names={folder["id"]: folder["name"] for folder in categories},
+        author_by_post={item["tweet_id"]: group for group in groups.values() for item in group["bookmarks"]},
+        content_type_names=CONTENT_TYPE_NAMES, following_ids=following.following_ids(),
+        csrf_token=get_csrf_token(),
+    )
+
+
 def render_home(message="", query="", author="", category="", category_message="", manage_categories=False):
     all_bookmarks = get_all_bookmarks()
     groups = bookmark_author_groups(all_bookmarks)
@@ -1288,7 +1363,7 @@ def render_home(message="", query="", author="", category="", category_message="
         else:
             category = ""
     failed_bookmarks = sorted(
-        (item for item in all_bookmarks if item["metadata_status"] == "error"),
+        (item for item in all_bookmarks if item["metadata_status"] == "error" and not database.skip_reason(item)),
         key=lambda item: item["metadata_failed_at"] or "",
         reverse=True,
     )
@@ -1305,10 +1380,15 @@ def render_home(message="", query="", author="", category="", category_message="
         ]
 
     order = list_order(request.values)
+    if order:
+        visible_bookmarks = visible_bookmarks[::-1]
     return render_template_string(
         HTML,
-        count=count_bookmarks(),
-        bookmarks=visible_bookmarks[::-1] if order else visible_bookmarks,
+        count=len(all_bookmarks),
+        bookmarks=visible_bookmarks[:CARD_BATCH],
+        result_count=len(visible_bookmarks),
+        card_limit=CARD_BATCH,
+        pending_cards=[item["tweet_id"] for item in visible_bookmarks[CARD_BATCH:]],
         order=order,
         authors=authors,
         following_ids=following.following_ids(),
@@ -1493,6 +1573,8 @@ def reconcile_removed_bookmarks(report, tracked, cdp_url):
     with closing(verify_bookmark_states(candidates, account, cdp_url=cdp_url)) as results:
         try:
             for index, (tweet_id, bookmarked) in enumerate(results, start=1):
+                if shutdown_requested.is_set():
+                    break
                 if bookmarked is True or bookmarked is False:
                     if tracked[tweet_id]["x_post_unavailable_reason"]:
                         set_x_post_unavailable_reason(tweet_id, None)
@@ -1527,14 +1609,19 @@ def sync_worker(mode):
         existing = get_bookmark_ids()
         tracked = get_tracked_x_bookmarks() if mode == "full" else {}
         cdp_url = os.getenv("X_BOOKMARK_CDP_URL")
-        previous_head = get_x_bookmark_sync_head() if mode == "incremental" else []
+        owner = database.library_account()
+        previous_head = get_x_bookmark_sync_head() if owner and mode == "incremental" else []
         phase = "正在查找新增收藏，已读取 {count} 条收藏。" if previous_head else "正在全量读取，已读取 {count} 条收藏。"
 
         def update_progress(_scrolls, observed):
+            if shutdown_requested.is_set():
+                return False
             update_sync_state(message=StatusMessage(phase, count=observed))
 
         def verify_tail():
             nonlocal phase
+            if shutdown_requested.is_set():
+                return False
             phase = "正在重新打开收藏页，核对尾部，已读取 {count} 条收藏。"
             update_sync_state(message="正在重新打开收藏页，核对尾部…")
 
@@ -1542,11 +1629,17 @@ def sync_worker(mode):
             cdp_url=cdp_url,
             on_progress=update_progress,
             previous_head=previous_head,
-            on_verify=verify_tail,
+            on_verify=verify_tail, expected_account=owner,
         )
         tweet_ids = report["unique_tweet_ids"]
         coverage = report["status"]
         limited = report["stop_reason"] == "direct_rate_limited"
+        if report["stop_reason"] == "account_changed":
+            update_sync_state(status="error", message="采集期间 X 账号已切换，请确认账号后重新同步。")
+            return
+        account = report.get("account")
+        if report["stop_reason"] == "account_mismatch" or (owner and account and account != owner):
+            raise database.SyncAccountError("X 账号与收藏库不匹配，请在专用 Chrome 中切回原账号。")
         if not tweet_ids and coverage != "complete":
             update_sync_state(
                 status="error",
@@ -1557,6 +1650,8 @@ def sync_worker(mode):
             )
             return
 
+        if not account:
+            raise database.SyncAccountError("无法确认 X 账号，未写入收藏。请在专用 Chrome 中登录后重试。")
         sync_head = report["sync_head"] if coverage in {"complete", "probable_end", "incremental"} else None
         new_ids = [tweet_id for tweet_id in tweet_ids if tweet_id not in existing]
         added = import_remote_bookmarks(
@@ -1570,7 +1665,9 @@ def sync_worker(mode):
             with fetch_lock:
                 queued_sync_metadata.update(new_ids)
                 start_queued_metadata()
-        removed, reconcile_message = reconcile_removed_bookmarks(report, tracked, cdp_url) if mode == "full" else (0, "")
+        removed, reconcile_message = 0, ""
+        if mode == "full" and not shutdown_requested.is_set():
+            removed, reconcile_message = reconcile_removed_bookmarks(report, tracked, cdp_url)
         update_sync_state(
             status="completed",
             message={
@@ -1587,7 +1684,7 @@ def sync_worker(mode):
             reason=report["reason"],
             stop_reason=report["stop_reason"],
         )
-    except CaptureBusy as exc:
+    except (CaptureBusy, database.SyncAccountError) as exc:
         update_sync_state(status="error", message=str(exc))
     except Exception:
         app.logger.exception("同步 X 收藏失败")
@@ -1747,7 +1844,8 @@ def following_edit():
     ):
         abort(400)
     saved, queued = following.edit_accounts(
-        ids, action, group_id=group_id, review=review, note=note, sync_change=x_list_sync.queue_change,
+        ids, action, group_id=group_id, review=review, note=note,
+        sync_change=x_list_sync.queue_change if LIST_SYNC_ENABLED else None,
     )
     if queued:
         start_x_list_worker()
@@ -1769,6 +1867,8 @@ def x_lists_client():
 
 def run_x_list_worker():
     global list_worker_active
+    if not LIST_SYNC_ENABLED:
+        return
     while True:
         with list_worker_lock:
             try:
@@ -1937,10 +2037,20 @@ def sync_start():
     with sync_lock:
         if sync_state["status"] == "running":
             return jsonify(localized_state(sync_state)), 409
+        if not x_operation_lock.acquire(blocking=False):
+            return jsonify(status="error", message=tr("正在处理 X 收藏，请稍后再试。")), 409
         sync_state.update(sync_defaults, status="running", message="正在连接已登录 X 的 Chrome…")
+
+    def run_sync():
+        try:
+            sync_worker(mode)
+        finally:
+            x_operation_lock.release()
+
     try:
-        threading.Thread(target=sync_worker, args=(mode,), name="x-bookmark-sync", daemon=True).start()
+        threading.Thread(target=run_sync, name="x-bookmark-sync", daemon=True).start()
     except RuntimeError:
+        x_operation_lock.release()
         app.logger.exception("无法启动 X 收藏同步任务")
         update_sync_state(status="error", message="无法启动同步任务，请稍后重试。")
         return jsonify(localized_state(get_sync_state())), 500
@@ -1988,6 +2098,7 @@ def sync_preview():
             "new_ids": new_ids,
             "x_order": preview.get("x_bookmark_order", tweet_ids),
             "observed_at": observed_at,
+            "account": report.get("account"),
         })
         if new_ids else None
     )
@@ -2012,9 +2123,15 @@ def sync_import():
         added = import_remote_bookmarks(new_ids)
     else:
         new_ids = confirmation["new_ids"]
-        added = import_remote_bookmarks(
-            new_ids, x_order=confirmation["x_order"], observed_at=confirmation["observed_at"],
-        )
+        account = confirmation.get("account")
+        if account is not None and (not isinstance(account, str) or not re.fullmatch(r"[A-Za-z0-9_]{1,15}", account)):
+            return render_sync("导入预览无效，请重新选择诊断报告。"), 400
+        try:
+            added = import_remote_bookmarks(
+                new_ids, x_order=confirmation["x_order"], observed_at=confirmation["observed_at"], account=account,
+            )
+        except database.SyncAccountError as exc:
+            return render_sync(str(exc)), 409
     message = tr("导入完成，新增 {added} 条，跳过已存在或已取消的收藏 {skipped} 条。").format(added=added, skipped=len(new_ids) - added)
     return redirect(url_for("sync_home", message=message))
 
@@ -2068,10 +2185,40 @@ def restore_bookmark_route():
     return back_to_trash("已恢复到本地收藏库。X 端收藏状态没有改变。")
 
 
+LOCAL_REMOVED = "原帖已删除或作者已封禁，仅移入本地回收站。"
+
+
+def confirm_removal(tweet_id, owner, check_only):
+    verification = {"expected_account": owner} if owner else {}
+    if check_only:
+        verification["check_only"] = True
+    try:
+        return x_delete_bookmark(tweet_id, **verification)
+    except XResultUnknown:
+        # Never issue a second click. Only a fresh page under the same account can settle it.
+        if owner and not check_only and not shutdown_requested.is_set():
+            try:
+                with closing(verify_bookmark_states({tweet_id: ""}, owner)) as results:
+                    found, state = next(results)
+                    if found == tweet_id:
+                        if state is False:
+                            return True
+                        if state in database.SKIP_REASONS:
+                            return state
+            except (XWebError, StopIteration, RuntimeError, OSError):
+                pass
+        raise
+
+
 def remove_one_bookmark(tweet_id):
     try:
         check_only = database.deletion_needs_check(tweet_id)
+        owner = database.bookmark_owner(tweet_id)
+        saved = database.get_bookmark_batch([tweet_id])
+        known = database.skip_reason(saved[0]) if saved else None
         prepared = prepare_delete(tweet_id)
+    except database.SyncAccountError as exc:
+        return str(exc), 409
     except Exception:
         app.logger.exception("准备取消收藏时，本地数据库发生错误")
         return "本地数据库操作失败，未向 X 发送请求。", 500
@@ -2080,13 +2227,14 @@ def remove_one_bookmark(tweet_id):
         return "本地收藏中不存在这条帖子。", 404
 
     try:
-        if check_only:
-            if not x_delete_bookmark(tweet_id, check_only=True):
-                message = "已核对，X 上仍为已收藏。可重新发起取消收藏。"
-                fail_delete(tweet_id, message)
-                return message, 409
-        else:
-            x_delete_bookmark(tweet_id)
+        confirmed = known if known in database.SKIP_REASONS else confirm_removal(tweet_id, owner, check_only)
+        local_reason = confirmed if confirmed in database.SKIP_REASONS else None
+        if check_only and confirmed is False:
+            message = "已核对，X 上仍为已收藏。可重新发起取消收藏。"
+            fail_delete(tweet_id, message)
+            return message, 409
+        if confirmed is not True and not local_reason:
+            raise XResultUnknown("取消收藏结果待核对。再次提交将先读取 X 状态。")
     except XResultUnknown as exc:
         fail_delete(tweet_id, str(exc), unknown=True)
         return str(exc), 502
@@ -2099,18 +2247,25 @@ def remove_one_bookmark(tweet_id):
         return "取消收藏时发生错误，本地收藏已保留。", 502
 
     try:
-        finalized = finalize_delete(tweet_id)
+        finalized = finalize_delete(tweet_id, unavailable=local_reason)
     except Exception:
+        if local_reason:
+            app.logger.exception("本地归档失败")
+            return "本地归档失败，请检查收藏库。", 500
         app.logger.exception("X 已确认取消收藏，但本地更新失败")
         return "X 已确认取消收藏，但本地数据库更新失败。请暂时不要重复操作这条帖子。", 500
 
     if not finalized:
+        if local_reason:
+            return "本地归档失败，请检查收藏库。", 500
         return "X 已确认取消收藏，但本地归档记录异常。请暂时不要重复操作这条帖子。", 500
 
+    if local_reason:
+        return LOCAL_REMOVED, 200
     return "已从 X 取消收藏，并从本地收藏库移除。", 200
 
 
-delete_lock = threading.Lock()
+x_operation_lock = threading.Lock()
 delete_job_lock = threading.Lock()
 delete_job = {"status": "idle"}
 
@@ -2126,13 +2281,18 @@ def delete_bookmarks_worker(tweet_ids):
     failed_id = None
     try:
         for tweet_id in tweet_ids:
+            if shutdown_requested.is_set():
+                failure = "剩余收藏尚未处理。"
+                break
             failed_id = tweet_id
             message, status = remove_one_bookmark(tweet_id)
             if status not in {200, 404}:
                 failure = message
                 break
-            removed += status == 200
+            removed += status == 200 and message != LOCAL_REMOVED
             with delete_job_lock:
+                if message == LOCAL_REMOVED:
+                    delete_job["local_removed"] = delete_job.get("local_removed", 0) + 1
                 delete_job["resolved_ids"].append(tweet_id)
                 delete_job["removed"] = removed
             failed_id = None
@@ -2142,7 +2302,7 @@ def delete_bookmarks_worker(tweet_ids):
     finally:
         with delete_job_lock:
             delete_job.update(status="failed" if failure else "completed", failed_id=failed_id, error=failure)
-            delete_lock.release()
+            x_operation_lock.release()
 
 
 @app.get("/delete-bookmarks/status")
@@ -2172,19 +2332,19 @@ def start_delete_bookmarks():
         return jsonify(message=tr("请选择有效的收藏后重试。")), 400
 
     with delete_job_lock:
-        if not delete_lock.acquire(blocking=False):
-            return jsonify(message=tr("已有取消收藏正在处理，请稍后再提交。")), 409
+        if not x_operation_lock.acquire(blocking=False):
+            return jsonify(message=tr("正在处理 X 收藏，请稍后再试。")), 409
         previous_job = delete_job
         job_id = secrets.token_hex(12)
         try:
             delete_job = {
                 "id": job_id, "status": "running", "total": len(tweet_ids),
-                "removed": 0, "resolved_ids": [], "failed_id": None, "error": "",
+                "removed": 0, "local_removed": 0, "resolved_ids": [], "failed_id": None, "error": "",
             }
             threading.Thread(target=delete_bookmarks_worker, args=(tweet_ids,), daemon=True).start()
         except Exception:
             delete_job = previous_job
-            delete_lock.release()
+            x_operation_lock.release()
             app.logger.exception("无法启动后台取消收藏")
             return jsonify(message=tr("无法启动后台取消收藏，请重试。")), 500
     return jsonify(id=job_id, message="已提交给 Mac 后台处理，可以离开此页。"), 202
@@ -2202,13 +2362,13 @@ def delete_bookmark_route():
         message, status = "请求验证失败，请刷新页面后重试。", 400
     elif not tweet_id.isascii() or not tweet_id.isdigit():
         message, status = "Tweet ID 格式不正确。", 400
-    elif not delete_lock.acquire(blocking=False):
-        message, status = "另一条取消收藏正在处理，请稍后重试。", 409
+    elif not x_operation_lock.acquire(blocking=False):
+        message, status = "正在处理 X 收藏，请稍后再试。", 409
     else:
         try:
             message, status = remove_one_bookmark(tweet_id)
         finally:
-            delete_lock.release()
+            x_operation_lock.release()
 
     if wants_json:
         return jsonify(message=tr(message)), status
@@ -2225,8 +2385,8 @@ def import_notes():
         return render_home("没有检测到输入内容。")
 
     matches = LINK_PATTERN.findall(notes)
-    imported = duplicates = invalid = 0
-    seen = set()
+    invalid = 0
+    links = []
 
     for position, raw_url in enumerate(matches, start=1):
         url = raw_url.rstrip(".,;")
@@ -2236,18 +2396,10 @@ def import_notes():
             continue
 
         tweet_id = id_match.group(1)
-        if tweet_id in seen or bookmark_exists(tweet_id):
-            duplicates += 1
-            continue
+        links.append((tweet_id, url, position))
 
-        seen.add(tweet_id)
-        save_bookmark({
-            "tweet_id": tweet_id,
-            "url": url,
-            "source_order": position
-        })
-        imported += 1
-
+    imported = database.import_links(links)
+    duplicates = len(links) - imported
     message = tr(
         "导入完成！新增 {added} 条，跳过重复 {duplicates} 条，无法识别 {invalid} 条。本地总数：{total} 条。"
     ).format(added=imported, duplicates=duplicates, invalid=invalid, total=count_bookmarks())
@@ -2261,7 +2413,8 @@ def start_fetch():
         data = request.form
     elif not isinstance(data, dict):
         return jsonify(ok=False, message=tr("请求参数格式不正确。")), 400
-    retry = str(data.get("retry", "")).lower() in ("1", "true", "yes")
+    last_only = data.get("retry") == "last"
+    retry = last_only or str(data.get("retry", "")).lower() in ("1", "true", "yes")
     # Continue accepting the former batch-size field from older pages.
     try:
         batch_size = int(data.get("batch_size", 50))
@@ -2274,11 +2427,11 @@ def start_fetch():
         if fetch_state["status"] in ACTIVE_FETCH_STATUSES:
             return jsonify(ok=False, message=tr("已有获取任务正在运行。")), 409
 
-        candidates = get_fetch_candidates(retry=retry)
+        candidates = get_fetch_candidates(retry=retry, last_only=last_only)
         if not candidates:
             return jsonify(
                 ok=False,
-                message=tr("目前没有待获取的帖子。" if not retry else "目前没有失败项需要重试。")
+                message=tr("上一轮没有可重试的失败项。" if last_only else "目前没有失败项需要重试。" if retry else "目前没有待获取的帖子。")
             )
 
         if not start_metadata_task(candidates, retry=retry):
@@ -2316,22 +2469,19 @@ def resume_fetch():
 @app.route("/retry-one", methods=["POST"])
 def retry_one():
     tweet_id = request.form.get("tweet_id", "").strip()
-    item = next(
-        (b for b in get_all_bookmarks() if b["tweet_id"] == tweet_id),
-        None
-    )
-    if not item:
+    items = database.get_bookmark_batch([tweet_id])
+    if not items:
         return render_home("找不到这条收藏。")
-
+    if database.skip_reason(items[0]):
+        return render_home("原帖已删除或作者已封禁，已跳过。")
+    if get_fetch_state()["status"] in ACTIVE_FETCH_STATUSES:
+        return render_home("已有获取任务正在运行。")
     try:
-        fetch_one_metadata(item)
+        fetch_one_metadata(items[0])
         return render_home(tr("Tweet {tweet_id} 获取成功！").format(tweet_id=tweet_id))
     except Exception as exc:
-        update_metadata(tweet_id, {
-            "metadata_status": "error",
-            "metadata_error": str(exc)[:300]
-        })
-        return render_home(tr("重试失败：{error}").format(error=tr(str(exc)[:200])))
+        message = record_fetch_failure(tweet_id, exc)
+        return render_home(tr("重试失败：{error}").format(error=tr(message)))
 
 
 @app.route("/connect")

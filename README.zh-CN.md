@@ -2,6 +2,8 @@
 
 [English](README.en.md) · [使用指南](GUIDE.md) · [开发计划](ROADMAP.md) · [更新记录](CHANGELOG.md)
 
+**源码更新** · main 已包含 v0.2.1 的同步保护、收藏列表加载和 macOS 26 兼容改进。下方下载链接仍指向已发布的 v0.2.0。
+
 按关键词或作者搜索 X 收藏，分类整理，并在 Mac 上保留已获取的正文和图片。
 
 **[下载 Mac 安装包](https://github.com/flightlessness/x-bookmark-manager/releases/download/v0.2.0/X-Bookmark-Manager-0.2.0-mac-arm64.dmg)** · [SHA-256](https://github.com/flightlessness/x-bookmark-manager/releases/download/v0.2.0/X-Bookmark-Manager-0.2.0-mac-arm64.dmg.sha256) · [Python 版 ZIP](https://github.com/flightlessness/x-bookmark-manager/releases/download/v0.2.0/X-Bookmark-Manager-0.2.0-python.zip) · [ZIP 校验](https://github.com/flightlessness/x-bookmark-manager/releases/download/v0.2.0/X-Bookmark-Manager-0.2.0-python.zip.sha256) · [全部下载](https://github.com/flightlessness/x-bookmark-manager/releases/tag/v0.2.0)

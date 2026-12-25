@@ -30,7 +30,7 @@ def tr(text):
 
 def unit(count, label):
     if count == 1 and language() == "en":
-        return {"条": "post", "条本地收藏": "local bookmark"}[label]
+        return {"条": "post", "条本地收藏": "local bookmark", "条显示结果": "result"}[label]
     return tr(label)
 
 

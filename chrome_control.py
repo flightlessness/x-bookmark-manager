@@ -1,3 +1,4 @@
+from contextlib import ExitStack, suppress
 import os
 import re
 
@@ -35,7 +36,10 @@ DELETED_POST_NOTICES = (
     "This Post was deleted",
     "This Tweet was deleted by the Tweet author",
     "This Tweet was deleted",
+    "This post was deleted by its author",
     "此帖子已被作者删除",
+    "这条帖子已被帖子作者删除",
+    "此帖子已被帖子作者删除",
     "此帖子已被删除",
     "此帖已被作者删除",
     "这条帖子已被作者删除",
@@ -48,6 +52,9 @@ POST_NOTICE_STATES = {
         "This post is from a suspended account",
         "This tweet is from a suspended account",
         "此帖子来自已被冻结的账号",
+        "此帖子来自已被封禁的账号",
+        "这条帖子来自已被冻结的账号",
+        "此帖子来自已被冻结的帐户",
         "這則貼文來自已遭停權的帳號",
         "このポストは凍結されたアカウントのものです",
     ), POST_SUSPENDED),
@@ -69,7 +76,7 @@ POST_UNAVAILABLE_STATES = frozenset(POST_NOTICE_STATES.values())
 
 READ_BOOKMARK_STATE = """({tweetId, remove, add, postNotices, allowBookmarkState}) => {
     const path = `/status/${tweetId}`;
-    if (!location.pathname.endsWith(path)) return null;
+    if (!["x.com", "www.x.com"].includes(location.hostname) || !location.pathname.endsWith(path)) return null;
     const posts = new Set([...document.querySelectorAll("article a[href]")]
         .filter(link => link.pathname.endsWith(path))
         .map(link => link.closest("article")));
@@ -104,6 +111,28 @@ READ_BOOKMARK_STATE = """({tweetId, remove, add, postNotices, allowBookmarkState
 
 def bookmark_buttons(article):
     return article.locator(REMOVE_BOOKMARK), article.locator(ADD_BOOKMARK)
+
+
+def confirmed_control(article, tweet_id):
+    """Return a single visible control belonging to the target post, never a quoted post."""
+    remove, add = bookmark_buttons(article)
+    states = (remove.count(), add.count())
+    if states in ((1, 0), (0, 1)):
+        bookmarked = states == (1, 0)
+        # Pin the exact button. If the timeline re-renders, a detached handle
+        # fails safely instead of resolving the locator to a different post.
+        control = (remove if bookmarked else add).first.element_handle(timeout=CHECK_TIMEOUT)
+        if control and control.is_visible() and control.evaluate("""(button, id) => {
+            const path = "/status/" + id;
+            const post = button.closest("article");
+            return ["x.com", "www.x.com"].includes(location.hostname)
+                && location.pathname.endsWith(path)
+                && post && [...post.querySelectorAll("a[href]")].some(link =>
+                    link.closest("article") === post && link.origin === location.origin
+                    && link.pathname.endsWith(path));
+        }""", tweet_id):
+            return bookmarked, control
+    raise XWebError("无法识别收藏按钮状态，已停止操作。")
 
 
 def open_post_for_verification(page, tweet_id, username):
@@ -168,12 +197,12 @@ def verify_bookmark_states(candidates, account, *, cdp_url=None):
         raise XWebError("Chrome 会话中断，未核实的收藏已保留。") from exc
 
 
-def delete_bookmark(tweet_id, *, check_only=False):
+def delete_bookmark(tweet_id, *, check_only=False, expected_account=None):
     """
     Remove one X bookmark through the user's logged-in Chrome.
 
-    Returns True only after the page visibly confirms the
-    bookmark has been removed.
+    True confirms absence, False means still bookmarked on a read-only check.
+    A specific tombstone reason permits local archival only.
 
     Never retries automatically.
     """
@@ -186,13 +215,9 @@ def delete_bookmark(tweet_id, *, check_only=False):
     tweet_url = f"https://x.com/i/web/status/{tweet_id}"
 
     click_attempted = False
-    browser = None
-    page = None
-
     try:
-        with sync_playwright() as p:
+        with sync_playwright() as p, ExitStack() as tabs:
             address = os.getenv("X_BOOKMARK_CDP_URL", CDP_URL)
-            print(f"[Chrome] Connecting to {address}")
 
             browser = p.chromium.connect_over_cdp(
                 address,
@@ -205,7 +230,12 @@ def delete_bookmark(tweet_id, *, check_only=False):
             context = browser.contexts[0]
             page = context.new_page()
 
-            print(f"[Chrome] Opening Tweet {tweet_id}")
+            # Release this temporary tab while Playwright is still connected.
+            @tabs.callback
+            def close_post():
+                with suppress(PlaywrightError):
+                    if not page.is_closed():
+                        page.close()
 
             response = page.goto(
                 tweet_url,
@@ -213,12 +243,12 @@ def delete_bookmark(tweet_id, *, check_only=False):
                 timeout=NAVIGATION_TIMEOUT
             )
 
-            if response and response.status >= 400:
+            if response is None:
+                raise XWebError("无法核对 X 页面，请检查网络和专用 Chrome 的登录状态。")
+            if response.status >= 400 and response.status not in {404, 410}:
                 raise XWebError(
                     f"X 页面加载失败，HTTP {response.status}。"
                 )
-
-            page.wait_for_timeout(3000)
 
             current_url = page.url.lower()
 
@@ -230,6 +260,17 @@ def delete_bookmark(tweet_id, *, check_only=False):
                     "Chrome 当前没有有效的 X 登录会话，请手动登录。"
                 )
 
+            # Wait for the requested post, not an arbitrary delay or a reply's button.
+            state = page.wait_for_function(READ_BOOKMARK_STATE, arg={
+                "tweetId": tweet_id, "remove": READ_REMOVE_BOOKMARK, "add": READ_ADD_BOOKMARK,
+                "postNotices": POST_NOTICE_STATES, "allowBookmarkState": response.status < 400,
+            }, timeout=STATE_TIMEOUT).json_value()
+            if state in {POST_DELETED, POST_SUSPENDED}:
+                if expected_account and current_x_account(page) != expected_account:
+                    raise XWebError("无法确认当前 X 账号与收藏所属账号一致，操作已停止。")
+                return state
+            if state == POST_UNAVAILABLE or response.status >= 400:
+                raise XWebError("原帖暂时不可用，已保留本地收藏。")
             target_link = page.locator(
                 f'a[href$="/status/{tweet_id}"]'
             )
@@ -248,35 +289,22 @@ def delete_bookmark(tweet_id, *, check_only=False):
                     "无法定位目标帖子，可能尚未加载或 X 页面发生变化。"
                 )
 
-            remove_button, add_button = bookmark_buttons(article)
+            def verify_owner():
+                if expected_account and current_x_account(page) != expected_account:
+                    raise XWebError("无法确认当前 X 账号与收藏所属账号一致，操作已停止。")
 
-            print("[Chrome] Checking current bookmark state")
-
-            if remove_button.count() > 0:
-                print("[Chrome] Bookmark confirmed.")
-
-            elif add_button.count() > 0:
-                print(
-                    "[Chrome] Bookmark is already absent. "
-                    "No click is needed."
-                )
+            verify_owner()
+            bookmarked, control = confirmed_control(article, tweet_id)
+            if not bookmarked:
+                verify_owner()
                 return True
-
-            else:
-                raise XWebError(
-                    "无法识别收藏按钮状态，已停止操作。"
-                )
-
             if check_only:
                 return False
 
-            print("[Chrome] Clicking remove bookmark once.")
-
+            verify_owner()
             click_attempted = True
-            remove_button.first.click(timeout=10000)
-
-            print("[Chrome] Waiting for X to update the page.")
-
+            control.click(timeout=10000)
+            _, add_button = bookmark_buttons(article)
             try:
                 add_button.first.wait_for(
                     state="visible",
@@ -288,12 +316,10 @@ def delete_bookmark(tweet_id, *, check_only=False):
                     "请手动检查 X 页面，不要直接重复操作。"
                 )
 
-            if remove_button.count() > 0:
-                if remove_button.first.is_visible():
-                    raise XWebError(
-                        "页面仍显示已收藏状态，无法确认操作成功。"
-                    )
+            if confirmed_control(article, tweet_id)[0]:
+                raise XWebError("页面仍显示已收藏状态，无法确认操作成功。")
 
+            verify_owner()
             print("[Chrome] Bookmark removal confirmed.")
             return True
 
@@ -305,16 +331,4 @@ def delete_bookmark(tweet_id, *, check_only=False):
         if isinstance(exc, PlaywrightTimeoutError):
             raise XWebError("Chrome 页面操作超时。") from exc
 
-        raise XWebError(
-            f"Chrome 自动化发生错误：{type(exc).__name__}: "
-            f"{str(exc)[:250]}"
-        )
-
-    finally:
-        if page is not None:
-            try:
-                if not page.is_closed():
-                    page.close()
-            except Exception:
-                pass
-
+        raise XWebError("无法核对 X 页面，请检查网络和专用 Chrome 的登录状态。") from exc

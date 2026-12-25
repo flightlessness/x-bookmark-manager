@@ -12,11 +12,20 @@ from urllib.parse import urlencode, urlsplit
 CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 PYTHON = sys.executable
 STATUS = sys.stdout
+PAGE_ERROR = "无法打开 Chrome 页面。可退出后重新启动。"
 RUNNING_FETCH = {"running", "paused", "stopping"}
 
 
 def notify(text, **details):
     print(json.dumps({"text": text, **details}, ensure_ascii=False), file=STATUS, flush=True)
+
+
+class ChromeProfileBusy(RuntimeError):
+    pass
+
+
+class ChromeDisconnected(RuntimeError):
+    pass
 
 
 class ShutdownGate:
@@ -58,9 +67,17 @@ class ShutdownGate:
 
 
 def next_command(commands):
-    for line in sys.stdin:
-        commands.put(line.strip())
-    commands.put("quit")
+    # A browser crash can end the service while stdin is still open. Do not
+    # hold the interpreter's buffered stdin lock in a daemon thread at exit.
+    try:
+        with os.fdopen(os.dup(sys.stdin.fileno()), "r", encoding="utf-8") as source:
+            for line in source:
+                command = line.strip()
+                if command == "quit":
+                    break
+                commands.put(command)
+    finally:
+        commands.put("quit")
 
 
 def wait_for_chrome(profile, process):
@@ -68,13 +85,47 @@ def wait_for_chrome(profile, process):
     for _ in range(80):
         if process.poll() is not None:
             raise RuntimeError("专用 Chrome 未能启动。")
-        if port_file.exists():
-            lines = port_file.read_text().splitlines()
-            if len(lines) >= 2:
+        try:
+            lines = port_file.read_text(encoding="ascii").splitlines()
+            if len(lines) >= 2 and lines[1].startswith("/devtools/browser/"):
                 port = int(lines[0])
-                return f"http://127.0.0.1:{port}"
+                if 0 < port <= 65535:
+                    return f"http://127.0.0.1:{port}"
+        except (FileNotFoundError, ValueError):
+            # Chrome may still be publishing the port file.
+            pass
         time.sleep(0.25)
     raise RuntimeError("Chrome 调试端口未就绪。")
+
+
+def connect_chrome(playwright, chrome, cdp, browser_error):
+    # A fresh profile can publish its port just before CDP accepts connections.
+    for attempt in range(3):
+        if chrome.poll() is not None:
+            raise ChromeDisconnected("专用 Chrome 未能启动。")
+        try:
+            browser = playwright.chromium.connect_over_cdp(cdp, timeout=4000)
+        except browser_error:
+            if attempt == 2:
+                raise
+            time.sleep(0.4)
+        else:
+            if not browser.contexts:
+                raise RuntimeError("没有找到可用的 Chrome 会话。")
+            return browser
+
+
+def open_library(context, page, url):
+    # A restored session can contain unrelated tabs. Only reuse the library
+    # or an empty tab. Page objects can also become stale between commands.
+    if page is None or page.is_closed() or not (
+        page.url == "about:blank" or page.url.startswith(url + "/")
+    ):
+        page = context.new_page()
+    if page.url != url + "/":
+        page.goto(url, wait_until="domcontentloaded", timeout=12000)
+    page.bring_to_front()
+    return page
 
 
 def start_website(repo, cdp):
@@ -97,19 +148,17 @@ def start_website(repo, cdp):
     return project, gate, server, f"http://127.0.0.1:{server.server_port}"
 
 
-def job_status(project, finish_paused=False):
+def job_status(project):
     with project.fetch_lock:
         state = dict(project.fetch_state)
-        if finish_paused and state["status"] == "paused":
-            project.fetch_state["status"] = "running"
-            project.fetch_resume_event.set()
     return state, project.get_sync_state()["status"] == "running", project.get_delete_job()["status"] == "running"
 
 
 def can_close_website(project, gate):
     if not gate.drained():
         return False
-    fetch, syncing, deleting = job_status(project, finish_paused=True)
+    project.request_shutdown()
+    fetch, syncing, deleting = job_status(project)
     return fetch["status"] not in RUNNING_FETCH and not syncing and not deleting
 
 
@@ -159,7 +208,9 @@ def main(repo, support):
 def run(repo, support, log, BrowserError, sync_playwright, translate=str):
     profile = support / "Chrome"
     reports = support / "Reports"
-    profile.mkdir(exist_ok=True)
+    if profile.is_symlink():
+        raise ChromeProfileBusy("无法使用专用 Chrome 资料目录。")
+    profile.mkdir(mode=0o700, exist_ok=True)
     reports.mkdir(exist_ok=True)
     if (profile / "SingletonLock").is_symlink():
         owner = (profile / "SingletonLock").readlink().name.rsplit("-", 1)[-1]
@@ -169,7 +220,7 @@ def run(repo, support, log, BrowserError, sync_playwright, translate=str):
             except ProcessLookupError:
                 pass
             else:
-                raise RuntimeError("专用 Chrome 仍由另一个进程使用。请先关闭它。")
+                raise ChromeProfileBusy("专用 Chrome 仍由另一个进程使用。请先关闭它。")
     (profile / "DevToolsActivePort").unlink(missing_ok=True)
     commands = queue.Queue()
     threading.Thread(target=next_command, args=(commands,), daemon=True).start()
@@ -178,17 +229,20 @@ def run(repo, support, log, BrowserError, sync_playwright, translate=str):
         CHROME, f"--user-data-dir={profile}", "--remote-debugging-address=127.0.0.1",
         "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check",
         "--disable-background-mode", "about:blank",
-    ], stdout=log, stderr=log)
+    ], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+       env={k: v for k, v in os.environ.items() if k not in {
+           "FLASK_SECRET_KEY", "X_BOOKMARK_LAN_PASSWORD", "X_BOOKMARK_CDP_URL", "X_CLIENT_ID", "X_REDIRECT_URI",
+       }})
     cdp = None
     server = gate = project = collector = None
     try:
         cdp = wait_for_chrome(profile, chrome)
         project, gate, server, web_url = start_website(repo, cdp)
         with sync_playwright() as playwright:
-            browser = playwright.chromium.connect_over_cdp(cdp, timeout=10000)
+            browser = connect_chrome(playwright, chrome, cdp, BrowserError)
             context = browser.contexts[0]
-            web_page = context.pages[0] if context.pages else context.new_page()
-            web_page.goto(web_url, wait_until="domcontentloaded", timeout=12000)
+            blank = next((page for page in context.pages if page.url == "about:blank"), None)
+            web_page = open_library(context, blank, web_url)
             login_page = None
             request_capture = False
             next_check = 0.0
@@ -207,10 +261,12 @@ def run(repo, support, log, BrowserError, sync_playwright, translate=str):
                     quitting = True
                     gate.begin()
                     request_capture = False
+                if not quitting and (chrome.poll() is not None or not browser.is_connected()):
+                    raise ChromeDisconnected("专用 Chrome 已关闭或连接中断。")
                 if quitting:
                     if collector is None and can_close_website(project, gate):
                         break
-                    state, syncing, deleting = job_status(project, finish_paused=True)
+                    state, syncing, deleting = job_status(project)
                     if collector is not None:
                         note = "正在退出：等待 X 收藏采集写完报告…"
                     elif syncing:
@@ -225,10 +281,14 @@ def run(repo, support, log, BrowserError, sync_playwright, translate=str):
                 else:
                     try:
                         if action == "open":
-                            if web_page.is_closed():
-                                web_page = context.new_page()
-                                web_page.goto(web_url, wait_until="domcontentloaded", timeout=10000)
-                            web_page.bring_to_front()
+                            try:
+                                web_page = open_library(context, web_page, web_url)
+                            except BrowserError:
+                                # The first call may have just delivered a delayed tab-close event.
+                                if web_page is None or not web_page.is_closed():
+                                    raise
+                                web_page = open_library(context, None, web_url)
+                            note = "管理器已打开。可在网页中同步 X 收藏。"
                         elif action in {"login", "capture"}:
                             if action == "capture":
                                 request_capture = collector is None
@@ -236,11 +296,30 @@ def run(repo, support, log, BrowserError, sync_playwright, translate=str):
                                 login_page = context.new_page()
                                 login_page.goto("https://x.com/i/bookmarks", wait_until="commit", timeout=10000)
                             if action == "login":
-                                login_page.bring_to_front()
+                                try:
+                                    login_page.bring_to_front()
+                                except BrowserError:
+                                    if not login_page.is_closed():
+                                        raise
+                                    login_page = context.new_page()
+                                    login_page.goto("https://x.com/i/bookmarks", wait_until="commit", timeout=10000)
+                                    login_page.bring_to_front()
+                                note = "请在专用 Chrome 窗口中确认 X 账号。"
                         elif action == "preview" and report:
                             open_preview(context, web_url, report)
                     except BrowserError:
-                        note = "无法打开 Chrome 页面。可退出后重新启动。"
+                        if not browser.is_connected():
+                            raise ChromeDisconnected("专用 Chrome 已关闭或连接中断。") from None
+                        if action == "login":
+                            if login_page and not login_page.is_closed() and login_page.url in ("about:blank", "chrome-error://chromewebdata/"):
+                                try:
+                                    login_page.close()
+                                except BrowserError:
+                                    pass
+                            login_page = None
+                        elif action == "open":
+                            web_page = None
+                        note = PAGE_ERROR
 
                     if request_capture and collector is None and time.monotonic() >= next_check:
                         next_check = time.monotonic() + 2
@@ -283,7 +362,8 @@ def run(repo, support, log, BrowserError, sync_playwright, translate=str):
                 display = (note, bool(report), quitting)
                 if display != last_note:
                     print(f"[launcher] {note}", file=log, flush=True)
-                    notify(note, ready=True, preview=bool(report), quitting=quitting, url=web_url)
+                    notify(note, ready=True, preview=bool(report), quitting=quitting, url=web_url,
+                           page_error=note == PAGE_ERROR)
                     last_note = display
 
             notify("结果已写入磁盘，正在关闭网站与专用 Chrome…", quitting=True)
@@ -309,7 +389,11 @@ def run(repo, support, log, BrowserError, sync_playwright, translate=str):
                 chrome.wait(timeout=8)
             except subprocess.TimeoutExpired:
                 chrome.terminate()
-                chrome.wait(timeout=10)
+                try:
+                    chrome.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    # Do not force kill a browser with pending profile writes.
+                    raise ChromeProfileBusy("专用 Chrome 仍由另一个进程使用。请先关闭它。") from None
     notify("已保存并关闭。", done=True)
 
 

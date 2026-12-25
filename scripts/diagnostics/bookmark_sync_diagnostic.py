@@ -480,7 +480,8 @@ def scroll_bookmarks(page, records, pending, previous_head, on_progress, *, hist
             if now - last_update >= 5:
                 count = len(set(ids).union(observed))
                 if on_progress is not None:
-                    on_progress(scrolls, count)
+                    if on_progress(scrolls, count) is False:
+                        return "shutdown"
                 else:
                     print(f"[诊断] 已滚动 {scrolls} 次，观察到 {count} 条收藏。")
                 last_update = now
@@ -547,7 +548,8 @@ def follow_bookmark_pages(page, records, request_template, previous_head, on_pro
     while monotonic() < deadline:
         analysis = analyze_pages(records)
         if on_progress:
-            on_progress(analysis["pages_in_chain"], len(analysis["unique_tweet_ids"]))
+            if on_progress(analysis["pages_in_chain"], len(analysis["unique_tweet_ids"])) is False:
+                return "shutdown"
         if stop := direct_stop(analysis, previous_head):
             return stop
         if analysis["reason"] not in {"missing_first_page", "missing_next_page"}:
@@ -611,7 +613,7 @@ def try_direct_pagination(page, records, pending, templates, previous_head, on_p
         return None
 
 
-def capture_bookmarks(records, *, cdp_url=None, on_progress=None, previous_head=()):
+def capture_bookmarks(records, *, cdp_url=None, on_progress=None, previous_head=(), expected_account=None):
     with sync_playwright() as playwright:
         browser = playwright.chromium.connect_over_cdp(cdp_url or CDP_URL, timeout=15000)
         if not browser.contexts:
@@ -666,6 +668,10 @@ def capture_bookmarks(records, *, cdp_url=None, on_progress=None, previous_head=
             except PlaywrightError:
                 pass
             account = current_x_account(page)
+            if expected_account and account and account != expected_account:
+                return "account_mismatch", None
+            if not account:
+                previous_head = ()
             history = urlparse(page.url).path.rstrip("/") in {"/i/history", "/i/history/bookmarks"}
             if history and response is not None and not any(
                 "page" in record and record["request_cursor"] is None for record in records
@@ -685,7 +691,10 @@ def capture_bookmarks(records, *, cdp_url=None, on_progress=None, previous_head=
                 )
             if stop_reason is None:
                 stop_reason = scroll_bookmarks(page, records, pending, previous_head, on_progress, history=history)
-            return stop_reason, account if account == current_x_account(page) else None
+            final_account = current_x_account(page)
+            if account and final_account and account != final_account:
+                return "account_changed", None
+            return stop_reason, account if account == final_account else None
         finally:
             for record in pending.values():
                 record.setdefault("error", "采集停止时请求尚未完成")
@@ -696,21 +705,32 @@ def capture_bookmarks(records, *, cdp_url=None, on_progress=None, previous_head=
                 pass
 
 
-def capture_attempt(address, on_progress, previous_head=()):
+def capture_attempt(address, on_progress, previous_head=(), expected_account=None):
     records = []
     try:
         stop_reason, account = capture_bookmarks(
-            records, cdp_url=address, on_progress=on_progress, previous_head=previous_head,
+            records, cdp_url=address, on_progress=on_progress, previous_head=previous_head, expected_account=expected_account,
         )
         error = None
+        if stop_reason == "account_mismatch":
+            records.clear()
+            error = "X 账号与收藏库不匹配，请在专用 Chrome 中切回原账号。"
+        elif stop_reason == "account_changed":
+            records.clear()
+            error = "采集期间 X 账号已切换，请确认账号后重新同步。"
+        elif stop_reason == "shutdown":
+            error = "同步已中断，已保留读到的收藏。"
     except (RuntimeError, PlaywrightError) as exc:
         stop_reason = "capture_error"
-        error = str(exc).split("\n", 1)[0][:200]
+        if isinstance(exc, PlaywrightError):
+            error = "无法完成读取，请检查网络和专用 Chrome 的登录状态。"
+        else:
+            error = str(exc).split("\n", 1)[0][:200]
         account = None
     return {"stop_reason": stop_reason, "capture_error": error, "requests": records, "account": account}
 
 
-def collect_report(*, cdp_url=None, on_progress=None, previous_head=(), on_verify=None):
+def collect_report(*, cdp_url=None, on_progress=None, previous_head=(), on_verify=None, expected_account=None):
     address = cdp_url or CDP_URL
     started_at = datetime.now().astimezone()
 
@@ -725,15 +745,19 @@ def collect_report(*, cdp_url=None, on_progress=None, previous_head=(), on_verif
                 raise
             raise CaptureBusy("另一轮 X 收藏采集正在运行，请稍后重试。") from exc
 
-        report = capture_attempt(address, on_progress, previous_head)
+        report = capture_attempt(address, on_progress, previous_head, expected_account)
         analysis = analyze_report(report)
-        if observed_tail(report["requests"], analysis, report["stop_reason"]):
-            if on_verify is not None:
-                on_verify()
-            else:
+        if (observed_tail(report["requests"], analysis, report["stop_reason"])
+                and (on_verify is None or on_verify() is not False)):
+            if on_verify is None:
                 print("[诊断] 发现疑似尾页，正在重新打开收藏页核对。")
-            verification = capture_attempt(address, on_progress)
-            if analyze_report(verification)["status"] == "complete":
+            verification = capture_attempt(address, on_progress, expected_account=expected_account or report.get("account"))
+            if verification["stop_reason"] in {"account_changed", "account_mismatch"} or (
+                report.get("account") and verification.get("account") and report["account"] != verification["account"]
+            ):
+                report = {"requests": [], "stop_reason": "account_changed", "account": None,
+                          "capture_error": "采集期间 X 账号已切换，请确认账号后重新同步。"}
+            elif analyze_report(verification)["status"] == "complete":
                 report = verification
             else:
                 report["verification"] = verification

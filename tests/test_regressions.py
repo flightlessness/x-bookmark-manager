@@ -102,19 +102,86 @@ class PaginationTests(TestCase):
     def test_desktop_start_does_not_open_or_collect_x(self):
         context_manager = MagicMock()
         browser = context_manager.__enter__.return_value.chromium.connect_over_cdp.return_value
-        browser_context = Mock(pages=[Mock()])
+        blank = Mock(url="about:blank")
+        blank.is_closed.return_value = False
+        browser_context = Mock(pages=[blank])
         browser.contexts = [browser_context]
-        project = SimpleNamespace(fetch_lock=Lock(), fetch_state={"status": "idle"},
+        project = SimpleNamespace(request_shutdown=Mock(), fetch_lock=Lock(), fetch_state={"status": "idle"},
                                   get_sync_state=lambda: {"status": "idle"},
                                   get_delete_job=lambda: {"status": "idle"})
         with TemporaryDirectory() as temp, patch.object(launcher, "notify"), patch.object(
             launcher, "next_command", side_effect=lambda commands: (commands.put(""), commands.put("quit")),
         ), patch.object(launcher, "wait_for_chrome", return_value="http://127.0.0.1:9223"), patch.object(
             launcher, "start_website", return_value=(project, ShutdownGate(None), Mock(), "http://127.0.0.1:8765"),
-        ), patch.object(launcher.subprocess, "Popen", return_value=Mock(poll=lambda: 0)) as popen:
+        ), patch.object(launcher.subprocess, "Popen", return_value=Mock(poll=lambda: None)) as popen:
             launcher.run(Path(temp), Path(temp), StringIO(), RuntimeError, lambda: context_manager)
         browser_context.new_page.assert_not_called()
         self.assertEqual(popen.call_count, 1)
+
+    def test_chrome_port_publish_and_connect_retry(self):
+        proc = Mock(poll=lambda: None)
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "DevToolsActivePort"
+            path.write_text("99999\n/devtools/browser/bad")
+            with patch.object(launcher.time, "sleep", side_effect=lambda _: path.write_text(
+                "53782\n/devtools/browser/test"
+            )):
+                url = launcher.wait_for_chrome(Path(temp), proc)
+            self.assertEqual(url, "http://127.0.0.1:53782")
+        driver = Mock()
+        browser = Mock(contexts=[Mock()])
+        connect = driver.chromium.connect_over_cdp
+        connect.side_effect = [RuntimeError("port opening"), browser]
+        with patch.object(launcher.time, "sleep"):
+            self.assertIs(launcher.connect_chrome(driver, proc, url, RuntimeError), browser)
+        self.assertEqual(connect.call_count, 2)
+        proc.poll = lambda: 1
+        with self.assertRaises(launcher.ChromeDisconnected):
+            launcher.connect_chrome(driver, proc, url, RuntimeError)
+        self.assertEqual(connect.call_count, 2)
+
+    def test_chrome_uses_its_own_tab_and_handles_disconnect(self):
+        context_manager = MagicMock()
+        browser = context_manager.__enter__.return_value.chromium.connect_over_cdp.return_value
+        restored = Mock(url="https://example.org")
+        context = Mock(pages=[restored])
+        browser.contexts = [context]
+        browser.is_connected.return_value = False
+        gate, server = ShutdownGate(None), Mock()
+        project = SimpleNamespace(request_shutdown=Mock(), fetch_lock=Lock(), fetch_state={"status": "idle"},
+                                  get_sync_state=lambda: {"status": "idle"},
+                                  get_delete_job=lambda: {"status": "idle"})
+        proc = Mock(poll=lambda: None)
+        with (
+            TemporaryDirectory() as temp, patch.object(launcher, "notify"),
+            patch.object(launcher, "next_command", side_effect=lambda commands: commands.put("open")),
+            patch.object(launcher, "wait_for_chrome", return_value="http://127.0.0.1:53642"),
+            patch.object(launcher, "start_website", return_value=(project, gate, server, "http://127.0.0.1:8765")),
+            patch.dict(os.environ, {"FLASK_SECRET_KEY": "dummy", "X_BOOKMARK_LAN_PASSWORD": "dummy"}),
+            patch.object(launcher.subprocess, "Popen", return_value=proc) as popen,
+        ):
+            with self.assertRaises(launcher.ChromeDisconnected):
+                launcher.run(Path(temp), Path(temp), StringIO(), RuntimeError, lambda: context_manager)
+            self.assertIn(f"--user-data-dir={Path(temp) / 'Chrome'}", popen.call_args.args[0])
+            self.assertNotIn("FLASK_SECRET_KEY", popen.call_args.kwargs["env"])
+            self.assertNotIn("X_BOOKMARK_LAN_PASSWORD", popen.call_args.kwargs["env"])
+        self.assertTrue(gate.closing)
+        project.request_shutdown.assert_called()
+        server.shutdown.assert_called_once()
+        server.server_close.assert_called_once()
+        restored.goto.assert_not_called()
+        context.new_page.assert_called_once()
+
+    def test_chrome_refuses_an_in_use_profile(self):
+        with TemporaryDirectory() as temp, patch.object(launcher.subprocess, "Popen") as popen:
+            profile = Path(temp) / "Chrome"
+            profile.mkdir()
+            (profile / "SingletonLock").symlink_to(f"host-{os.getpid()}")
+            (profile / "DevToolsActivePort").write_text("keep")
+            with self.assertRaises(launcher.ChromeProfileBusy):
+                launcher.run(Path(temp), Path(temp), StringIO(), RuntimeError, Mock())
+            popen.assert_not_called()
+            self.assertEqual((profile / "DevToolsActivePort").read_text(), "keep")
 
     def test_new_history_document_and_later_page_form_a_chain(self):
         state = json.dumps(timeline("10", cursor="next"), separators=(",", ":"))
@@ -139,7 +206,7 @@ class PaginationTests(TestCase):
         state = {"status": "running"}
         deletion = {"status": "idle"}
         app = SimpleNamespace(
-            fetch_lock=Lock(), fetch_state={"status": "idle"}, fetch_resume_event=Event(),
+            request_shutdown=Mock(), fetch_lock=Lock(), fetch_state={"status": "idle"}, fetch_resume_event=Event(),
             get_sync_state=lambda: state,
             get_delete_job=lambda: deletion,
         )
@@ -195,6 +262,249 @@ class AppTests(TestCase):
         with self.client.session_transaction() as session:
             self.csrf = session["csrf_token"]
 
+    def test_card_batches_match_filtered_order_and_skip_missing_records(self):
+        ids = [str(i) for i in range(100, 221)]
+        links = [(i, f"https://x.com/demo/status/{i}", n) for n, i in enumerate(ids, 1)]
+        self.assertEqual(database.import_links(links + links[:1]), len(ids))
+        self.assertEqual(database.import_links(links), 0)
+        database.save_bookmark({"tweet_id": "42", "url": "https://x.com/other/status/42"})
+        home = self.client.get("/?q=demo&order=reverse").get_data(as_text=True)
+        visible = re.findall(r'data-bookmark-id="([0-9]+)"', home)
+        pending = json.loads(re.search(r'id="pending-cards">(.+?)</script>', home)[1])
+        limit = self.project.CARD_BATCH
+        self.assertEqual(len(visible), limit)
+        self.assertEqual(visible + pending, ids[::-1])
+        with database.database_session() as conn:
+            conn.execute("DELETE FROM bookmarks WHERE tweet_id=?", (pending[1],))
+        form = {"tweet_id": pending[:limit], "csrf_token": self.csrf, "q": "demo", "order": "reverse"}
+        response = self.client.post("/bookmark-cards", data=form)
+        self.assertEqual(response.status_code, 200)
+        html = response.get_data(as_text=True)
+        self.assertEqual(re.findall(r'data-bookmark-id="([0-9]+)"', html), pending[:1] + pending[2:limit])
+        self.assertIn('name="q" value="demo"', html)
+        for invalid in ({"tweet_id": pending}, {"tweet_id": ["x"]}, {"csrf_token": ""}):
+            self.assertEqual(self.client.post("/bookmark-cards", data=form | invalid).status_code, 400)
+
+    def test_shutdown_wakes_paused_worker_without_starting_next_item(self):
+        project = self.project
+        with (
+            patch.object(project, "shutdown_requested", Event()),
+            patch.object(project, "fetch_resume_event", Event()),
+            patch.object(project, "fetch_state", {"status": "paused"}),
+            patch.object(project, "queued_sync_metadata", {"8"}),
+            patch.object(project, "fetch_one_metadata") as fetch,
+            patch.object(project, "start_metadata_task") as start,
+        ):
+            gate = ShutdownGate(None)
+            gate.begin()
+            self.assertFalse(launcher.can_close_website(project, gate))
+            self.assertTrue(project.fetch_resume_event.is_set())
+            project.fetch_worker([{"tweet_id": "7"}])
+            self.assertTrue(launcher.can_close_website(project, gate))
+            fetch.assert_not_called()
+            start.assert_not_called()
+
+    def test_offline_and_rate_limit_stop_fetch_without_exhausting_library(self):
+        project = self.project
+        for i in range(25):
+            database.save_bookmark({"tweet_id": str(i)})
+        for exc, attempts in ((project.requests.HTTPError(response=Mock(status_code=429)), 1),
+                              (project.requests.ConnectionError("offline"), 3)):
+            with (
+                patch.object(project, "fetch_state", project.fetch_state.copy()),
+                patch.object(project, "fetch_one_metadata", side_effect=exc) as fetch,
+                patch.object(project.time, "sleep"),
+            ):
+                pending = database.get_fetch_candidates()
+                project.fetch_worker(pending)
+                self.assertEqual(fetch.call_count, attempts)
+                self.assertEqual(project.fetch_state["status"], "error")
+                self.assertEqual(len(database.get_fetch_candidates()), len(pending) - attempts)
+
+    def test_account_switch_does_not_import_or_advance_head(self):
+        project = self.project
+        report = dict(status="incomplete", stop_reason="account_changed", unique_tweet_ids=["52"])
+        with (
+            patch.object(project, "sync_state", project.sync_defaults.copy()),
+            patch.object(project, "collect_report", return_value=report),
+            patch.object(project, "reconcile_removed_bookmarks") as reconcile,
+        ):
+            project.sync_worker("full")
+            self.assertEqual(project.get_sync_state()["status"], "error")
+            self.assertEqual(database.get_bookmark_ids(), set())
+            self.assertEqual(database.get_x_bookmark_sync_head(), [])
+            reconcile.assert_not_called()
+
+    def test_sync_is_bound_across_sessions_without_advancing_foreign_head(self):
+        project = self.project
+        database.import_remote_bookmarks(["51"], x_order=["51"], account="Alpha",
+            observed_at="2025-01-01T00:00:00+00:00", sync_head=["51"])
+        with database.database_session() as conn:
+            conn.execute("DROP TABLE x_sync_identity")  # v0.2.0 upgrade
+        database.init_db()
+        self.assertEqual(database.library_account(), "alpha")
+        with (
+            patch.object(project, "collect_report") as capture,
+            patch.object(project, "sync_state", project.sync_defaults.copy()),
+            patch.object(project, "start_queued_metadata") as queued,
+            patch.object(project, "reconcile_removed_bookmarks") as reconcile,
+        ):
+            for mode, account in (("incremental", "beta"), ("full", "beta"), ("incremental", None)):
+                capture.return_value = dict(status="complete", reason="end", stop_reason="complete",
+                    unique_tweet_ids=["52"], sync_head=["52"], account=account,
+                    started_at=datetime.now(timezone.utc).isoformat())
+                project.sync_worker(mode)
+                self.assertEqual(capture.call_args.kwargs["expected_account"], "alpha")
+                self.assertEqual(project.get_sync_state()["status"], "error")
+                self.assertEqual(database.get_bookmark_ids(), {"51"})
+                self.assertEqual(database.get_x_bookmark_sync_head(), ["51"])
+            queued.assert_not_called()
+            reconcile.assert_not_called()
+        with database.database_session() as conn:
+            conn.execute("DELETE FROM bookmarks")
+        database.init_db()
+        with self.assertRaises(database.SyncAccountError):
+            database.import_remote_bookmarks(["52"], account="beta")
+        self.assertEqual(database.get_bookmark_ids(), set())
+        self.assertEqual(database.library_account(), "alpha")
+
+    def test_mixed_legacy_library_is_preserved(self):
+        for post in ("61", "62"):
+            database.save_bookmark({"tweet_id": post})
+        with database.database_session() as conn:
+            conn.execute("UPDATE bookmarks SET x_bookmark_account = 'fixture' || tweet_id")
+        database.init_db()
+        with self.assertRaises(database.SyncAccountError):
+            database.library_account()
+        self.assertEqual(database.get_bookmark_ids(), {"61", "62"})
+
+    def test_large_urlencoded_move(self):
+        database.save_bookmark({"tweet_id": "1000000000000000000"})
+        ids = [str(10**18 + i) for i in range(20000)]
+        response = self.client.post("/categories/move", data={"tweet_id": ids,
+            "csrf_token": self.csrf, "destination": "uncategorized"}, headers={"Accept": "application/json"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(database.count_bookmarks(), 1)
+
+    def test_ambiguous_response_never_archives(self):
+        project = self.project
+        database.save_bookmark({"tweet_id": "101"})
+        with patch.object(project, "x_delete_bookmark", return_value=None):
+            self.assertEqual(project.remove_one_bookmark("101")[1], 502)
+        self.assertTrue(database.deletion_needs_check("101"))
+        for answer in (None, "unknown"):
+            with patch.object(project, "x_delete_bookmark", return_value=answer) as remote:
+                self.assertEqual(project.remove_one_bookmark("101")[1], 502)
+                remote.assert_called_once_with("101", check_only=True)
+                self.assertTrue(database.deletion_needs_check("101"))
+        self.assertTrue(database.bookmark_exists("101"))
+
+    def test_quitting_a_batch_finishes_only_the_current_removal(self):
+        project = self.project
+        for post in ("101", "102"):
+            database.save_bookmark({"tweet_id": post})
+        stop = Event()
+        def confirm(post):
+            self.assertEqual(post, "101")
+            self.assertTrue(database.deletion_needs_check(post))
+            stop.set()
+            return True
+        with (
+            patch.object(project, "delete_job", {"status": "running", "resolved_ids": []}),
+            patch.object(project, "shutdown_requested", stop),
+            patch.object(project, "x_operation_lock", Lock()),
+            patch.object(project, "x_delete_bookmark", side_effect=confirm) as remote,
+        ):
+            project.x_operation_lock.acquire()
+            project.delete_bookmarks_worker(["101", "102"])
+            self.assertFalse(project.x_operation_lock.locked())
+            self.assertEqual(project.get_delete_job()["resolved_ids"], ["101"])
+            remote.assert_called_once_with("101")
+        self.assertEqual(database.get_bookmark_ids(), {"102"})
+
+    def test_hidden_conflicting_and_unrelated_controls_are_rejected(self):
+        import chrome_control
+        from x_web import XWebError
+        remove, add = MagicMock(), MagicMock()
+        with patch.object(chrome_control, "bookmark_buttons", return_value=(remove, add)):
+            for counts, visible, matches in (
+                ((0, 0), True, True), ((1, 1), True, True), ((2, 0), True, True),
+                ((1, 0), False, True), ((0, 1), False, True),
+                ((1, 0), True, False), ((0, 1), True, False),
+            ):
+                with self.subTest(counts=counts, visible=visible, matches=matches):
+                    remove.count.return_value, add.count.return_value = counts
+                    for locator in (remove, add):
+                        button = locator.first.element_handle.return_value
+                        button.is_visible.return_value = visible
+                        button.evaluate.return_value = matches
+                    with self.assertRaises(XWebError):
+                        chrome_control.confirmed_control(Mock(), "123")
+
+    def test_chrome_error_does_not_persist_browser_details(self):
+        import chrome_control
+        database.save_bookmark({"tweet_id": "215"})
+        with patch.object(chrome_control, "sync_playwright") as playwright:
+            chromium = playwright.return_value.__enter__.return_value.chromium
+            chromium.connect_over_cdp.side_effect = chrome_control.PlaywrightError("private fixture address")
+            message, code = self.project.remove_one_bookmark("215")
+        self.assertEqual(code, 502)
+        self.assertNotIn("private fixture", message)
+        self.assertNotIn("private fixture", database.get_deleted_bookmarks()[0]["x_sync_error"])
+        self.assertTrue(database.bookmark_exists("215"))
+
+    def test_confirmed_removal_pins_the_control_and_rechecks_after_click(self):
+        import chrome_control
+        database.save_bookmark({"tweet_id": "216"})
+        with (
+            patch.object(chrome_control, "sync_playwright") as playwright,
+            patch.object(chrome_control, "bookmark_buttons") as controls,
+        ):
+            page = MagicMock(url="https://x.com/i/status/216")
+            page.goto.return_value.status = 200
+            browser = playwright.return_value.__enter__.return_value.chromium.connect_over_cdp.return_value
+            browser.contexts = [SimpleNamespace(new_page=lambda: page)]
+            remove, add = MagicMock(), MagicMock()
+            controls.return_value = (remove, add)
+            remove.count.side_effect = [1, 0]
+            add.count.side_effect = [0, 1]
+            self.assertEqual(self.project.remove_one_bookmark("216")[1], 200)
+            remove.first.element_handle.return_value.click.assert_called_once()
+            add.first.element_handle.return_value.evaluate.assert_called_once()
+            self.assertFalse(database.bookmark_exists("216"))
+
+    def test_account_mismatch_cannot_remove_or_archive(self):
+        import chrome_control
+        database.import_remote_bookmarks(["214"], x_order=["214"], account="expected",
+                                         observed_at=datetime.now(timezone.utc).isoformat())
+        with (
+            patch.object(chrome_control, "sync_playwright") as playwright,
+            patch.object(chrome_control, "current_x_account", return_value="other"),
+            patch.object(chrome_control, "bookmark_buttons") as controls,
+        ):
+            page = MagicMock(url="https://x.com/i/status/214")
+            page.is_closed.return_value = False
+            page.goto.return_value.status = 200
+            browser = playwright.return_value.__enter__.return_value.chromium.connect_over_cdp.return_value
+            browser.contexts = [SimpleNamespace(new_page=lambda: page)]
+            message, code = self.project.remove_one_bookmark("214")
+            self.assertEqual(code, 502)
+            self.assertIn("账号", message)
+            controls.assert_not_called()
+            page.close.assert_called_once()
+            self.assertTrue(database.bookmark_exists("214"))
+
+    def test_sync_excludes_overlapping_deletes_and_releases_lock_on_start_error(self):
+        project = self.project
+        with patch.object(project, "sync_state", project.sync_defaults.copy()):
+            form = {"csrf_token": self.csrf, "tweet_id": "121"}
+            with project.x_operation_lock:
+                for path in ("/sync/start", "/delete-bookmark", "/delete-bookmarks/start"):
+                    self.assertEqual(self.client.post(path, data=form).status_code, 409)
+            with patch.object(project.threading.Thread, "start", side_effect=RuntimeError), self.assertLogs(project.app.logger):
+                self.assertEqual(self.client.post("/sync/start", data=form).status_code, 500)
+            self.assertFalse(project.x_operation_lock.locked())
+
     def test_language_switch_persists_without_translating_user_content(self):
         database.save_bookmark({"tweet_id": "9001", "text": "搜索", "author_name": "未分类"})
         response = self.client.get("/settings/language/en/index?q=9001", follow_redirects=True)
@@ -218,7 +528,7 @@ class AppTests(TestCase):
         from ui_strings import english
         database.save_bookmark({"tweet_id": "441", "author_id": "101", "text": "Read later"})
         self.client.get("/settings/language/en/index")
-        for path in ["/", "/sync", "/trash", "/following", "/following/lists"]:
+        for path in ["/", "/sync", "/trash", "/following"]:
             page = self.client.get(path)
             self.assertEqual(page.status_code, 200)
             html = page.get_data(as_text=True)
@@ -288,6 +598,130 @@ class AppTests(TestCase):
             release.set()
             with project.fetch_lock:
                 project.fetch_state["status"] = "idle"
+
+    def test_retry_last_round_is_persistent_and_excludes_explicit_tombstones(self):
+        project = self.project
+        for n in range(10, 18):
+            database.save_bookmark({"tweet_id": str(n), "source_order": n})
+        database.update_metadata("10", {"metadata_status": "error", "metadata_error": "old"})
+        database.set_x_post_unavailable_reason("17", POST_DELETED)
+
+        def response(code, data):
+            r = project.requests.Response()
+            r.status_code = code
+            r._content = json.dumps(data).encode()
+            return r
+
+        replies = [
+            response(401, {"status": None}),
+            response(404, {"status": None}),
+            response(404, {"status": {"type": "tombstone", "reason": "deleted", "id": "13"}}),
+            response(200, {"status": {"type": "tombstone", "reason": "suspended", "id": "14"}}),
+            response(404, {"status": {"type": "tombstone", "reason": "deleted", "id": "9000"}}),
+            response(200, {"status": {"text": "valid", "quote": {"type": "tombstone", "reason": "deleted"}}}),
+        ]
+        with (
+            patch.object(project.requests, "get", side_effect=replies) as get,
+            patch.object(project, "fetch_state", project.fetch_state.copy()),
+            patch.object(project.time, "sleep"),
+        ):
+            project.fetch_worker(database.get_fetch_candidates())
+            self.assertEqual(get.call_count, 6)
+        database.init_db()
+        self.assertEqual(database.get_metadata_counts()["skipped"], 3)
+        self.assertEqual(database.get_metadata_counts()["last_failed"], 3)
+        self.assertEqual(database.count_bookmarks(), 8)
+        self.assertEqual([b["tweet_id"] for b in database.get_fetch_candidates(True)], ["10", "11", "12", "15"])
+        page = self.client.get("/").get_data(as_text=True)
+        for phrase in ("重试上一轮失败项", "重试全部失败项", "401 ·", "404 ·", "已停止重试"):
+            self.assertIn(phrase, page)
+        with patch.object(project, "start_metadata_task", return_value=True) as start:
+            self.assertEqual(self.client.post("/start-fetch", json={"retry":"last"}).json["total"], 3)
+            self.assertEqual([b["tweet_id"] for b in start.call_args.args[0]], ["11", "12", "15"])
+        with patch.object(project.requests, "get", return_value=response(200, {"status":{"text":"ok"}})) as get:
+            for post in ("13", "14", "17", "11"):
+                self.client.post("/retry-one", data={"tweet_id":post})
+            get.assert_called_once()
+        self.assertEqual(database.get_metadata_counts()["last_failed"], 2)
+        with patch.object(project.requests, "get", return_value=response(200, {"status":{"text":"ok"}})), \
+                patch.object(project, "fetch_state", project.fetch_state.copy()), patch.object(project.time, "sleep"):
+            project.fetch_worker(database.get_fetch_candidates(last_only=True))
+        self.assertEqual(database.get_metadata_counts()["last_failed"], 0)
+        self.assertEqual(database.get_metadata_counts()["error"], 1)
+        # A fresh, verified X state can clear an older suspension.
+        database.set_x_post_unavailable_reason("14", None)
+        self.assertEqual(database.get_metadata_counts()["error"], 2)
+        with patch.object(project, "x_delete_bookmark") as remote:
+            self.assertEqual(project.remove_one_bookmark("13"), (project.LOCAL_REMOVED, 200))
+            remote.assert_not_called()
+
+    def test_confirmed_tombstones_archive_locally_only_on_request(self):
+        project = self.project
+        for i, reason in (("41", POST_DELETED), ("42", POST_SUSPENDED), ("43", POST_UNAVAILABLE)):
+            database.save_bookmark({"tweet_id": i, "text":"archive me"})
+            database.set_x_post_unavailable_reason(i, reason)
+        with (
+            patch.object(project, "x_delete_bookmark", side_effect=project.XWebError("offline")) as click,
+            patch.object(project, "delete_job", {"status":"running", "resolved_ids":[]}),
+            patch.object(project, "x_operation_lock", Lock()),
+        ):
+            project.x_operation_lock.acquire()
+            project.delete_bookmarks_worker(["41","42","43"])
+            job = project.get_delete_job()
+            self.assertEqual(job["local_removed"],2)
+            self.assertEqual(job["removed"],0)
+            self.assertEqual(job["failed_id"],"43")
+            click.assert_called_once_with("43")
+        self.assertEqual(database.get_bookmark_ids(), {"43"})
+        self.assertEqual(database.import_remote_bookmarks(["41","42"],observed_at=datetime.now(timezone.utc).isoformat()),0)
+        self.assertIn("仅本地移除",self.client.get("/trash").get_data(as_text=True))
+        self.assertTrue(database.restore_deleted_bookmark("41"))
+        self.assertEqual(database.get_bookmark_batch(["41"])[0]["text"],"archive me")
+        self.assertEqual(database.get_fetch_candidates(True), [])
+
+    def test_live_post_notice_requires_explicit_reason(self):
+        import chrome_control
+        with patch.object(chrome_control, "sync_playwright") as driver, patch.object(chrome_control, "bookmark_buttons") as buttons:
+            page = MagicMock(url="https://x.com/i/status/50")
+            browser = driver.return_value.__enter__.return_value.chromium.connect_over_cdp.return_value
+            browser.contexts = [SimpleNamespace(new_page=lambda: page)]
+            page.goto.return_value.status = 404
+            for reason in (POST_UNAVAILABLE, POST_SUSPENDED, POST_DELETED):
+                page.wait_for_function.return_value.json_value.return_value = reason
+                database.save_bookmark({"tweet_id":"50"})
+                result = self.project.remove_one_bookmark("50")
+                if reason == POST_UNAVAILABLE:
+                    self.assertEqual(result[1],502)
+                    self.assertTrue(database.bookmark_exists("50"))
+                else:
+                    self.assertEqual(result, (self.project.LOCAL_REMOVED,200))
+                    self.assertFalse(database.bookmark_exists("50"))
+            buttons.assert_not_called()
+
+    def test_lost_click_confirmation_uses_one_read_only_check(self):
+        project = self.project
+        database.import_remote_bookmarks(["65"], x_order=["65"],account="fixture",
+            observed_at=datetime.now(timezone.utc).isoformat())
+        with (
+            patch.object(project, "x_delete_bookmark", side_effect=project.XResultUnknown("unknown")) as click,
+            patch.object(project, "verify_bookmark_states", return_value=((i, False) for i in ["65"])) as verify,
+        ):
+            self.assertEqual(project.remove_one_bookmark("65")[1],200)
+            click.assert_called_once_with("65",expected_account="fixture")
+            verify.assert_called_once_with({"65":""},"fixture")
+
+    def test_profiles_in_library_trash_and_following(self):
+        for n, attrs in [("41",{"author_username":"alice"}),("42",{"url":"https://x.com/bob/status/42"})]:
+            database.save_bookmark({"tweet_id": n})
+            database.update_metadata(n, {"author_avatar": "https://example.org/p.png", **attrs})
+        html=self.client.get("/",headers={"User-Agent":"iPhone"}).get_data(as_text=True)
+        for name in ("alice","bob"):
+            self.assertIn('class="author-avatar-link" href="https://x.com/'+name+'"',html)
+        database.prepare_delete("41")
+        database.finalize_delete("41")
+        self.assertIn('class="author-avatar-link" href="https://x.com/alice"',self.client.get("/trash").get_data(as_text=True))
+        self.assertFalse(self.project.x_profile_url({"author_username":"../bad","author_id":"x&url=bad"}))
+        self.assertEqual(self.project.x_profile_url({"username":"@smith","user_id":"5"}),"https://x.com/smith")
 
     def test_metadata_failures_show_latest_attempt_first_and_support_old_records(self):
         project = self.project
@@ -516,13 +950,14 @@ class AppTests(TestCase):
         self.assertIsNone(items["96"]["category_id"])
         self.assertIsNone(items["97"]["content_type"])
 
-    def test_avatar_link_shows_all_local_posts_by_author(self):
+    def test_avatar_opens_profile_and_name_keeps_author_filter(self):
         for tweet_id, author_id, text in [
             ("91", "9", "Match"), ("92", "9", "Other post by same author"), ("93", "10", "Another author"),
         ]:
             database.save_bookmark({"tweet_id": tweet_id, "author_id": author_id, "text": text})
         filtered = self.client.get("/?q=Match").get_data(as_text=True)
-        self.assertIn('class="author-avatar-link" href="/?author=id:9#my-bookmarks"', filtered)
+        self.assertIn('class="author-avatar-link" href="https://x.com/intent/user?user_id=9"', filtered)
+        self.assertIn('href="/?author=id:9#my-bookmarks"', filtered)
         author_view = self.client.get("/?author=id:9").get_data(as_text=True)
         self.assertIn("Other post by same author", author_view)
         self.assertNotIn("Another author", author_view)
@@ -628,6 +1063,7 @@ class AppTests(TestCase):
                 started.set()
                 if not resume.wait(3):
                     raise RuntimeError("fixture did not resume")
+                return True
             else:
                 raise project.XWebError("测试失败")
 
@@ -682,7 +1118,8 @@ class AppTests(TestCase):
             page.url = "https://x.com/i/status/824"
             remove, add = MagicMock(), MagicMock()
             remove.count.side_effect = [1, 1, 0]
-            add.count.return_value = 1
+            add.count.side_effect = [0, 0, 1]
+            control = remove.first.element_handle.return_value
             add.first.wait_for.side_effect = chrome_control.PlaywrightTimeoutError("fixture timeout")
             with patch.object(chrome_control, "bookmark_buttons", return_value=(remove, add)):
                 response = self.client.post("/delete-bookmark", data=payload, headers=headers)
@@ -695,13 +1132,13 @@ class AppTests(TestCase):
                 response = self.client.post("/delete-bookmark", data=payload, headers=headers)
                 self.assertEqual(response.status_code, 409)
                 self.assertTrue(database.bookmark_exists("824"))
-                remove.first.click.assert_called_once()
+                control.click.assert_called_once()
                 response = self.client.post("/delete-bookmark", data=payload, headers=headers)
                 self.assertEqual(response.status_code, 200)
                 self.assertFalse(database.bookmark_exists("824"))
                 self.assertEqual(database.get_deleted_bookmarks()[0]["x_sync_status"], "synced")
                 self.client.post("/delete-bookmark", data=payload, headers=headers)
-                remove.first.click.assert_called_once()
+                control.click.assert_called_once()
 
     def test_following_import_and_organize_without_changing_bookmarks(self):
         def archive(*ids):
@@ -752,6 +1189,8 @@ class AppTests(TestCase):
             patch("requests.sessions.Session.request") as http_request,
             patch("chrome_control.sync_playwright") as chrome,
         ):
+            edit(action="remove", user_id=["42"], group_id=group_id)
+            edit(action="add", user_id=["42"], group_id=group_id)
             edit(action="notes", user_id="42", account_review="unfollow", note="以前收藏过教程")
             edit(action="review", user_id=["42"], batch_review="unfollow")
             queue_change.assert_not_called()
@@ -772,7 +1211,7 @@ class AppTests(TestCase):
         home = self.client.get("/").get_data(as_text=True)
         self.assertIn("关注记录", home)
         self.assertIn("管理分组", home)
-        self.assertIn('href="/following/lists"', home)
+        self.assertNotIn('href="/following/lists"', home)
 
         html, token = preview((BytesIO(b"id,username\n43,one\n44,two\n"), "xporter.csv"))
         self.assertIn("1 个账号将移出当前清单", html)
@@ -840,7 +1279,19 @@ class AppTests(TestCase):
         chunk = self.client.get(next_url + "&fragment=1").get_data(as_text=True)
         self.assertEqual(re.findall(r'data-account-id="(\d+)"', chunk), [str(i) for i in range(43, 3, -1)])
 
+    def test_list_sync_disabled(self):
+        with patch("requests.sessions.Session.request") as http:
+            self.assertEqual(self.client.get("/following/lists").status_code, 404)
+            self.assertEqual(self.client.get("/connect?purpose=lists").status_code, 404)
+            for endpoint in ("preview", "action"):
+                self.assertEqual(self.client.post("/following/lists/" + endpoint).status_code, 404)
+            with self.client.session_transaction() as state:
+                state["oauth_lists"] = True
+            self.assertEqual(self.client.get("/callback").status_code, 404)
+            http.assert_not_called()
+
     def test_x_list_binding_previews_and_only_removes_manager_added_members(self):
+        self.enterContext(patch.object(self.project, "LIST_SYNC_ENABLED", True))
         project = self.project
         sync = project.x_list_sync
         with database.database_session() as conn:
@@ -910,6 +1361,7 @@ class AppTests(TestCase):
             self.assertIn("已核对", self.client.get("/following/lists").get_data(as_text=True))
 
     def test_list_oauth_is_separate_and_refreshes(self):
+        self.enterContext(patch.object(self.project, "LIST_SYNC_ENABLED", True))
         project = self.project
         sync = project.x_list_sync
         with patch.multiple(project, CLIENT_ID="fixture", REDIRECT_URI="http://localhost/callback"):
@@ -933,6 +1385,7 @@ class AppTests(TestCase):
             self.assertEqual(sync.read_tokens(project.LIST_TOKEN_FILE)["refresh_token"], "refresh")
 
     def test_list_oauth_starts_from_the_callback_host(self):
+        self.enterContext(patch.object(self.project, "LIST_SYNC_ENABLED", True))
         project = self.project
         callback_origin = "http://localhost:8765"
         with patch.multiple(project, CLIENT_ID="fixture", REDIRECT_URI=f"{callback_origin}/callback"):

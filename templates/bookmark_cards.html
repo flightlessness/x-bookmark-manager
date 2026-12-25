@@ -1,0 +1,86 @@
+{% from 'post_text.html' import post_text -%}
+{% from 'x_post_links.html' import x_post_attrs, x_post_web_fallback with context -%}
+{% from 'bookmark_categories.html' import category_options, category_view_fields with context -%}
+{% for item in bookmarks %}
+<article class="card" data-bookmark-id="{{ item.tweet_id }}" data-category="{{ item.category_id or 'uncategorized' }}">
+    <label class="select-card"><input type="checkbox" class="select-bookmark" value="{{ item.tweet_id }}"{% if categories %} name="tweet_id" form="move-bookmarks-form"{% endif %}> {{ tr('选中此帖') }}</label>
+    {% if item.article_cover_url or item.thumbnail_url %}
+        <a {{ x_post_attrs(item) }}>
+            <img class="cover" src="{{ (item.article_cover_url or item.thumbnail_url) | local_image }}" alt="{{ tr('Post 封面') }}" loading="lazy">
+        </a>
+    {% else %}
+        <div class="no-cover">
+            {% if item.metadata_status == 'error' %}{{ tr('暂时无法获取封面') }}
+            {% elif item.metadata_status == 'pending' %}{{ tr('尚未获取封面') }}
+            {% else %}{{ tr('此 Post 没有封面图片') }}{% endif %}
+        </div>
+    {% endif %}
+    <div class="card-body">
+        <div class="author">
+            {% set author_group = author_by_post.get(item.tweet_id) %}
+            {% set profile = x_profile_url(item) %}
+            {% if profile %}<a class="author-avatar-link" href="{{ profile }}" target="_blank" rel="noopener noreferrer" aria-label="{{ tr('打开 X 主页') }}">{% endif %}
+            {% if item.author_avatar %}
+                <img class="avatar" src="{{ item.author_avatar | local_image }}" alt="{{ tr('作者头像') }}" loading="lazy">
+            {% else %}<div class="avatar"></div>{% endif %}
+            {% if profile %}</a>{% endif %}
+            <div class="author-info">
+                <div class="author-name">
+                    {% if author_group %}<a href="{{ url_for('index', author=author_group.key, order=order, _anchor='my-bookmarks') }}" title="{{ tr('查看') }} {{ author_group.label }} {{ tr('的全部收藏') }}">{% endif %}
+                    {{ item.author_name or tr('未知作者') }}
+                    {% if author_group %}</a>{% endif %}
+                </div>
+                <div class="username">
+                    {% if item.author_username %}@{{ item.author_username }}
+                    {% else %}{{ tr('作者信息尚未获取') }}{% endif %}
+                    {% if author_group and author_group.key[3:] in following_ids and author_group.key.startswith('id:') %}
+                    · <a href="{{ url_for('following_home', account=author_group.key[3:], scope='all', _anchor='accounts') }}">{{ tr('关注记录') }}</a>
+                    {% endif %}
+                </div>
+            </div>
+        </div>
+        {% if item.article_title %}
+        <div class="article-title">
+            <strong>{{ item.article_title }}</strong>
+        </div>
+        {% endif %}
+        {{ post_text(item, tr("尚未获取 Post 正文，点击下方链接查看原帖。")) }}
+        {% if categories %}
+        <details class="card-category">
+            <summary>{{ tr('分类 ·') }} {{ category_names.get(item.category_id, tr('未分类')) }}</summary>
+            <form class="category-form" action="{{ url_for('move_bookmarks_to_category') }}" method="post">
+                {{ category_view_fields() }}
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="tweet_id" value="{{ item.tweet_id }}">
+                <select name="destination" aria-label="{{ tr('移动此帖到分类') }}">
+                    {{ category_options(categories, item.category_id) }}
+                </select>
+                <button class="secondary" type="submit">{{ tr('移动') }}</button>
+            </form>
+        </details>
+        {% endif %}
+        <div class="card-footer">
+            <a {{ x_post_attrs(item) }}>{{ tr('在 X 查看原帖 ↗') }}</a>
+            {{ x_post_web_fallback(item) }}
+            <span class="small">
+                {% if item.content_type %}{{ tr(content_type_names[item.content_type]) }}
+                {% else %}#{{ item.source_order or item.tweet_id }}{% endif %}
+            </span>
+            <form action="/delete-bookmark" method="post"
+                  data-background-delete
+                  data-confirm="{{ tr('确定要从 X 取消收藏这条帖子吗？此操作会同步影响你的 X 账号。') }}"
+                  style="margin:0; flex-shrink:0;">
+                <input type="hidden" name="tweet_id"
+                       value="{{ item.tweet_id }}">
+                <input type="hidden" name="csrf_token"
+                       value="{{ csrf_token }}">
+                {{ category_view_fields() }}
+                <button type="submit" disabled
+                        style="background:var(--danger); margin:0; padding:7px 12px; font-size:12px;">
+                    {{ tr('取消收藏') }}
+                </button>
+            </form>
+        </div>
+    </div>
+</article>
+{% endfor %}

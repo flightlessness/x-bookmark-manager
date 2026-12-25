@@ -28,6 +28,7 @@ FILES = (
     'static/following.css',
     'static/following.js',
     'static/list-order.js',
+    'templates/bookmark_cards.html',
     'templates/bookmark_categories.html',
     'templates/bookmark_dialog.html',
     'templates/bookmark_sync.html',

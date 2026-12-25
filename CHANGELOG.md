@@ -1,5 +1,11 @@
 # X 收藏管理器更新记录
 
+## main · v0.2.1 源码更新
+
+- 改进单账号同步保护、取消收藏结果核对和批量处理。首页收藏支持分批加载与自动续载。
+- 改进 macOS 26 升级和桌面启动体验，暂停 X List 同步并保留本地分组。
+- 此次更新公开源码和说明，安装包下载仍以已发布的 Release 为准。
+
 ## 2026-12-23 · [v0.2.0](https://github.com/flightlessness/x-bookmark-manager/releases/tag/v0.2.0)
 
 - 新增 Mac 独立版，内置 Python，提供独立窗口、临时体验、启动自检和模式切换。适用于 Apple 芯片 Mac 和 macOS 26。临时签名，未公证。

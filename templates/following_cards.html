@@ -7,7 +7,10 @@
                 <div class="account-body">
                     <div class="identity">
                         {% if item.avatar %}
+                        {% set profile = x_profile_url(item) %}
+                        {% if profile %}<a href="{{ profile }}" target="_blank" rel="noopener noreferrer" aria-label="{{ tr('打开 X 主页') }}">{% endif %}
                         <img src="{{ item.avatar }}" width="40" height="40" loading="lazy" alt="">
+                        {% if profile %}</a>{% endif %}
                         {% endif %}
                         <div>
                             <h3>{{ item.label }}</h3>

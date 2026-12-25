@@ -42,7 +42,7 @@ final class LibraryWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKU
                           backing: .buffered, defer: false)
         super.init()
         window.isReleasedWhenClosed = false
-        window.title = zh ? "X 收藏管理器" : "X Bookmark Manager"
+        window.title = zh ? (appName.hasSuffix(" Dev") ? "X 收藏管理器 · 开发版" : "X 收藏管理器") : appName
         window.delegate = self
         window.contentMinSize = NSSize(width: 680, height: 440)
         web.navigationDelegate = self
@@ -176,6 +176,11 @@ final class LibraryWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, WKU
             }
         }
     }
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        // Never replay a POST after WebKit restarts.
+        showError(URLError(.cannotLoadFromNetwork))
+    }
+
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         showError(error)
     }
