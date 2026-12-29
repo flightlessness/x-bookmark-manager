@@ -1,12 +1,10 @@
-# X 收藏管理器 · v0.2.0
+# X 收藏管理器 · v0.2.2
 
 [English](README.en.md) · [使用指南](GUIDE.md) · [开发计划](ROADMAP.md) · [更新记录](CHANGELOG.md)
 
-**源码更新** · main 已包含 v0.2.1 的同步保护、收藏列表加载和 macOS 26 兼容改进。下方下载链接仍指向已发布的 v0.2.0。
-
 按关键词或作者搜索 X 收藏，分类整理，并在 Mac 上保留已获取的正文和图片。
 
-**[下载 Mac 安装包](https://github.com/flightlessness/x-bookmark-manager/releases/download/v0.2.0/X-Bookmark-Manager-0.2.0-mac-arm64.dmg)** · [SHA-256](https://github.com/flightlessness/x-bookmark-manager/releases/download/v0.2.0/X-Bookmark-Manager-0.2.0-mac-arm64.dmg.sha256) · [Python 版 ZIP](https://github.com/flightlessness/x-bookmark-manager/releases/download/v0.2.0/X-Bookmark-Manager-0.2.0-python.zip) · [ZIP 校验](https://github.com/flightlessness/x-bookmark-manager/releases/download/v0.2.0/X-Bookmark-Manager-0.2.0-python.zip.sha256) · [全部下载](https://github.com/flightlessness/x-bookmark-manager/releases/tag/v0.2.0)
+**[下载 Mac 安装包](https://github.com/flightlessness/x-bookmark-manager/releases/download/v0.2.2/X-Bookmark-Manager-0.2.2-mac-arm64.dmg)** · [SHA-256](https://github.com/flightlessness/x-bookmark-manager/releases/download/v0.2.2/X-Bookmark-Manager-0.2.2-mac-arm64.dmg.sha256) · [Python 版 ZIP](https://github.com/flightlessness/x-bookmark-manager/releases/download/v0.2.2/X-Bookmark-Manager-0.2.2-python.zip) · [ZIP 校验](https://github.com/flightlessness/x-bookmark-manager/releases/download/v0.2.2/X-Bookmark-Manager-0.2.2-python.zip.sha256) · [全部下载](https://github.com/flightlessness/x-bookmark-manager/releases/tag/v0.2.2)
 
 **电脑已有 [Google Chrome](https://www.google.com/chrome/)？** Mac 独立版内置 Python、Playwright 和浏览器驱动。同步收藏只需联网并登录 X，无需终端、浏览器扩展、Python 版 ZIP 或 X 开发者账号。
 
@@ -20,11 +18,13 @@
 2. 启动后点击「运行自检」。自检使用临时数据检查内置工具和本地服务，不会验证 X 登录状态。
 3. 选择「打开本地收藏库」即可粘贴链接、搜索和分类，无需登录。也可以从应用菜单选择「临时体验」，关闭后会清空试用数据。
 
+从上一版本升级时，先退出并备份，再替换应用。v0.2.2 沿用原收藏库。
+
 ### 同步 X 收藏
 
 1. 选择「使用专用 Chrome」。如果已打开本地收藏库，先点「切换模式」。
 2. 在启动窗口点「登录 X」，在新打开的 Chrome 窗口中确认账号。这个窗口使用独立的浏览器资料，每个收藏库建议只用一个 X 账号。
-3. 点「重新打开收藏库」，进入「同步 X 收藏」页面，再点同名按钮。保持 Mac 唤醒，完成后查看结果。
+3. 点「重新打开收藏库」，在首页打开「同步 X 收藏」，再点同名按钮。保持 Mac 唤醒，完成后查看结果。
 
 **取消收藏会修改 X 账号。** 回收站只能恢复本地副本。结束使用时请在启动窗口点「退出」。
 
@@ -50,9 +50,9 @@ Mac 独立版遇到问题，请查看[故障排查](GUIDE.md#故障排查)。下
 
 ### 模式 1 · 先试试本地整理
 
-浏览器自动打开管理器。点击首页「粘贴帖子链接」，粘贴一条自己保存的帖子链接，点「导入收藏到本地」。再粘贴一次，结果应显示跳过重复。展开「管理分类」新建一个分类，移动刚导入的帖子，切到该分类查看。无需登录 X。
+浏览器自动打开管理器。点击首页「粘贴帖子链接」，粘贴一条自己保存的帖子链接，点「导入收藏到本地」。再粘贴一次，结果应显示跳过重复。在分类行下方新建一个分类，移动刚导入的帖子，切到该分类查看。无需登录 X。
 
-此模式禁用通过 Chrome 同步和取消收藏。手动补全会联网，已单独授权并绑定的 X List 仍可同步。退出时回到终端按回车，等任务完成再关窗口。
+此模式禁用通过 Chrome 同步和取消收藏。手动补全会联网，关注分组仅保存到本地。退出时回到终端按回车，等任务完成再关窗口。
 
 ### 模式 2 · 同步自己的 X 收藏
 
@@ -64,8 +64,8 @@ Mac 独立版遇到问题，请查看[故障排查](GUIDE.md#故障排查)。下
 
 ## 数据去向与备份
 
-- 本地导入链接不会主动同步到 X。手动补全和 X 同步后的自动补全会把帖子 ID 发给 FxTwitter，并从媒体来源下载图片。显示外部图片也可能发出网络请求。v0.2.0 已绑定的 X List 仍可能同步，详见[版本说明](GUIDE.md#整理已关注博主)。
-- 默认仅本机可访问。手机局域网访问仅适用于 Mac，使用 HTTP，请只在可信网络开启并保留密码。不要把服务或 Chrome 调试端口暴露到公网。
+- 本地导入链接不会主动同步到 X。手动补全和 X 同步后的自动补全会把帖子 ID 发给 FxTwitter，并从媒体来源下载图片。显示外部图片也可能发出网络请求。FxTwitter 读不到时，可用已登录的专用 Chrome 只读补全，不会取消收藏。
+- 默认仅本机可访问。手机访问仅适用于 Mac：同一 Wi-Fi 可用 HTTP；离开局域网后可用 Tailscale 打开同一管理器。手机访问固定使用端口 8765；该端口被占用时启动失败。Wi-Fi 和 Tailscale 的密码验证可分别关闭，默认都需要密码。不要开启 Tailscale Funnel，也不要把服务或 Chrome 调试端口暴露到公网。
 - 退出程序后备份 `bookmarks.db` 和 `bookmark_media/`（如果存在）。升级时先解压新版本，启动一次后退出，再把旧数据复制到新目录。覆盖前先备份目标文件。保留旧目录直到核对完成。
 - 不要把使用过的整个目录发给别人。`.env`、`.runtime/`（含浏览器登录状态和日志）、`tokens*.json`、诊断报告、数据库和图片均可能含私人信息。换机时建议重新登录和授权。
 
@@ -75,7 +75,7 @@ Mac 独立版遇到问题，请查看[故障排查](GUIDE.md#故障排查)。下
 | --- | --- |
 | 双击没反应 | 在解压目录打开终端，用上表的备用命令查看报错。确认 Python 版本，Linux 还需安装发行版对应的 venv 组件。 |
 | 下载依赖失败 | 检查能否访问 PyPI，确认 Python 版本和平台有对应的安装包，再次运行启动器。 |
-| 浏览器没打开 | 复制终端显示的本机地址。默认端口为 8765，如被占用可能自动换端口。OAuth 回调需要与登记地址一致。 |
+| 浏览器没打开 | 复制终端显示的本机地址。管理器固定使用端口 8765；如被占用，启动会失败并提示先关闭占用程序。OAuth 回调需要与登记地址一致。 |
 | 同步失败 | 确认选择了模式 2，并在专用 Chrome 里打开 X 收藏页检查登录状态。 |
 | 提示密钥为空 | 运行 `python3 -c "import secrets; print(secrets.token_hex(32))"`，将输出填入 `.env` 的 `FLASK_SECRET_KEY`。Windows 可把 python3 换成 py -3。请勿分享输出。 |
 
@@ -83,7 +83,7 @@ Mac 独立版遇到问题，请查看[故障排查](GUIDE.md#故障排查)。下
 
 [使用指南](GUIDE.md)包含增量同步、全量核对、回收站、关注分组和手机访问。命令行可用 `python3 start.py --local` 或 `python3 start.py --chrome` 直接进入对应模式。
 
-开发者可运行 `python3 start.py --setup` 只安装依赖和创建配置，然后用 `.venv/bin/python -m unittest discover -s tests -v` 做本地回归测试。Windows 将解释器路径换为 `.venv\Scripts\python.exe`。测试使用临时数据库和模拟响应。
+开发者可运行 `python3 start.py --setup` 只安装依赖和创建配置，然后用 `.venv/bin/python -m unittest tests.test_manager tests.test_lan_access -v` 检查导入、搜索、分类、回收站、取消收藏和访问控制。Windows 将解释器路径换为 `.venv\Scripts\python.exe`。测试使用临时数据库和模拟响应。
 
 ## 许可证
 

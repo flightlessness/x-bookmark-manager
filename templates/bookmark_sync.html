@@ -1,67 +1,30 @@
 {% from 'list_order.html' import order_button -%}
-<!doctype html>
-<html lang="{{ 'en' if ui_language() == 'en' else 'zh-CN' }}">
-<head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>{{ tr('同步 X 收藏 · X 收藏管理器') }}</title>
-    <style>
-        * { box-sizing: border-box; }
-        body { max-width: 760px; margin: 32px auto; padding: 0 16px; background: var(--page);
-               color: var(--text); font: 16px/1.6 -apple-system, BlinkMacSystemFont, sans-serif; }
-        main { background: var(--surface); padding: clamp(16px, 4vw, 28px); border-radius: 16px; }
-        h1, h2 { line-height: 1.25; }
-        a { color: var(--link); }
-        label, input, button { display: block; margin-top: 12px; }
-        input[type=file] { max-width: 100%; }
-        button { padding: 12px 18px; border: 0; border-radius: 24px; background: var(--button);
-                 color: var(--button-text); font: inherit; cursor: pointer; }
-        button:disabled { background: var(--disabled); cursor: wait; }
-        .sync-actions { display: flex; flex-wrap: wrap; gap: 12px; }
-        .secondary { background: var(--secondary-bg); color: var(--text); }
-        .secondary:disabled { color: var(--button-text); }
-        section + section { border-top: 1px solid var(--border); margin-top: 28px; padding-top: 12px; }
-        .muted { color: var(--muted); }
-        code { overflow-wrap: anywhere; }
-        .notice { padding: 12px; background: var(--notice); border-radius: 10px; }
-        .warning { padding: 12px; background: var(--warning); border-radius: 10px; }
-    </style>
-{% include 'bookmark_theme_head.html' %}
-</head>
-<body>
-<main>
-{% include 'bookmark_theme_control.html' %}
-    <a href="{{ url_for('index') }}">{{ tr('← 返回我的收藏') }}</a>
-    <h1>{{ tr('同步 X 收藏') }}</h1>
-    <section aria-label="{{ tr('同步操作') }}">
-        <p class="muted">{{ tr('请保持专用 Chrome 已登录 X。日常同步查找新增收藏。全量核对也会复查在 X 上已取消的收藏，并移入本地回收站。') }}</p>
-        <form id="sync-form" action="{{ url_for('sync_start') }}" method="post">
-            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-            <div class="sync-actions">
-                <button name="mode" value="incremental" type="submit">{{ tr('同步 X 收藏') }}</button>
-                <button class="secondary" name="mode" value="full" type="submit">{{ tr('全量核对') }}</button>
-            </div>
-        </form>
-        <p id="sync-message" role="status">{{ sync_state.message }}</p>
-        <p id="sync-summary" hidden></p>
-        <p id="sync-reconcile" hidden></p>
-        <p id="sync-coverage" class="warning" hidden></p>
-    </section>
-    <section aria-labelledby="report-heading">
-        <h2 id="report-heading">{{ tr('从 X 诊断报告导入') }}</h2>
-        {% if message %}<p class="notice" role="status">{{ tr(message) }}</p>{% endif %}
-        <p>{{ tr('在项目根目录连接已登录 X 的 Chrome 调试会话后运行：') }}</p>
-        <p><code>python scripts/diagnostics/bookmark_sync_diagnostic.py</code></p>
-        <form action="{{ url_for('sync_preview') }}" method="post" enctype="multipart/form-data">
-            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-            <label for="report">{{ tr('选择生成的诊断 JSON') }}</label>
-            <input id="report" name="report" type="file" accept=".json,application/json" required>
-            <button type="submit">{{ tr('预览导入') }}</button>
-        </form>
-    </section>
+<div id="sync" class="home-tool-panel home-sync"{% if not sync_open %} hidden{% endif %}>
+    <p class="muted">{{ tr('请保持专用 Chrome 已登录 X。日常同步查找新增收藏。全量核对也会复查在 X 上已取消的收藏，并移入本地回收站。') }}</p>
+    <form id="sync-form" action="{{ url_for('sync_start') }}" method="post">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="sync-actions">
+            <button name="mode" value="incremental" type="submit">{{ tr('同步 X 收藏') }}</button>
+            <button class="secondary" name="mode" value="full" type="submit">{{ tr('全量核对') }}</button>
+        </div>
+    </form>
+    <p id="sync-message" role="status">{{ sync_state.message }}</p>
+    <p id="sync-summary" hidden></p>
+    <p id="sync-reconcile" hidden></p>
+    <p id="sync-coverage" class="warning" hidden></p>
+    <h2>{{ tr('从 X 诊断报告导入') }}</h2>
+    {% if sync_message %}<p class="notice" role="status">{{ tr(sync_message) }}</p>{% endif %}
+    <p>{{ tr('在项目根目录连接已登录 X 的 Chrome 调试会话后运行：') }}</p>
+    <p><code>python scripts/diagnostics/bookmark_sync_diagnostic.py</code></p>
+    <form action="{{ url_for('sync_preview') }}" method="post" enctype="multipart/form-data">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <label for="report">{{ tr('选择生成的诊断 JSON') }}</label>
+        <input id="report" name="report" type="file" accept=".json,application/json" required>
+        <button type="submit">{{ tr('预览导入') }}</button>
+    </form>
     {% if preview %}
-    <section aria-labelledby="preview-heading">
-        <h2 id="preview-heading">{{ tr('导入预览') }}</h2>
+    <div class="sync-preview">
+        <h2>{{ tr('导入预览') }}</h2>
         {% if preview.status == "complete" %}
         <p>{{ tr('已确认分页链完整。') }}</p>
         {% elif preview.status == "probable_end" %}
@@ -89,78 +52,8 @@
             <button type="submit">{{ tr('确认导入新增收藏') }}</button>
         </form>
         {% endif %}
-    </section>
+    </div>
     {% endif %}
-</main>
-<script>
-const syncForm = document.getElementById("sync-form");
-const syncButtons = syncForm.querySelectorAll("button");
-const syncMessage = document.getElementById("sync-message");
-const syncSummary = document.getElementById("sync-summary");
-const syncReconcile = document.getElementById("sync-reconcile");
-const syncCoverage = document.getElementById("sync-coverage");
-const statusUrl = {{ url_for('sync_status') | tojson }};
-const coverageMessages = {
-    empty_repeated_cursor: uiText("X 返回了重复的空白页，复查未能核对同一个尾部。", "X repeated an empty page. The end could not be verified."),
-    missing_next_page: uiText("X 的分页还有下一页，本轮没能读到。", "The next X page could not be read."),
-    cursor_loop: uiText("X 的分页回到了读过的页面，尚未确认末页。", "Pagination returned to an earlier page. The end is unconfirmed."),
-};
-let syncTimer;
-
-function showSyncState(state) {
-    clearTimeout(syncTimer);
-    const running = state.status === "running";
-    const completed = state.status === "completed";
-    syncButtons.forEach(button => { button.disabled = running; });
-    syncMessage.textContent = state.message;
-    syncSummary.hidden = !completed;
-    if (completed) {
-        syncSummary.textContent = uiText(`已读 ${state.total} 条，新增 ${state.added} 条，跳过 ${state.total - state.added} 条。`, `Read: ${state.total}. Added: ${state.added}. Skipped: ${state.total - state.added}.`);
-    }
-    syncReconcile.hidden = !completed || !state.reconcile_message;
-    syncReconcile.textContent = state.reconcile_message || "";
-    syncCoverage.hidden = !completed || state.capture_status !== "incomplete";
-    if (!syncCoverage.hidden) {
-        if (state.stop_reason === "capture_timeout") {
-            syncCoverage.textContent = uiText("已达到本轮采集时限，尚未确认末页。", "Capture timed out before the final page was confirmed.");
-        } else {
-            syncCoverage.textContent = coverageMessages[state.reason] || uiText("本轮未能确认采集完整。", "Capture completeness could not be confirmed.");
-        }
-    }
-    if (running) syncTimer = setTimeout(readSyncStatus, 1000);
-}
-
-async function readSyncStatus() {
-    try {
-        const response = await fetch(statusUrl, {cache: "no-store"});
-        if (!response.ok) throw new Error("status unavailable");
-        showSyncState(await response.json());
-    } catch (error) {
-        syncMessage.textContent = uiText("正在重新连接本地管理器…", "Reconnecting to the local manager…");
-        syncTimer = setTimeout(readSyncStatus, 2000);
-    }
-}
-
-syncForm.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    if (syncButtons[0].disabled) return;
-    const data = new FormData(syncForm, event.submitter);
-    showSyncState({status: "running", message: uiText("正在启动同步…", "Starting sync…")});
-    clearTimeout(syncTimer);
-    try {
-        const response = await fetch(syncForm.action, {method: "POST", body: data});
-        const state = await response.json();
-        if (response.ok || response.status === 409) {
-            showSyncState(state);
-        } else {
-            showSyncState({status: "error", message: state.message || uiText("无法启动同步。", "Could not start sync.")});
-        }
-    } catch (error) {
-        readSyncStatus();
-    }
-});
-
-showSyncState({{ sync_state | tojson }});
-</script>
-</body>
-</html>
+    <script type="application/json" id="sync-state">{{ sync_state | tojson }}</script>
+    <script type="application/json" id="sync-status-url">{{ url_for('sync_status') | tojson }}</script>
+</div>

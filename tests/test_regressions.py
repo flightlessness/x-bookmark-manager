@@ -14,7 +14,16 @@ from unittest.mock import MagicMock, Mock, patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import database
-from chrome_control import POST_DELETED, POST_SUSPENDED, POST_UNAVAILABLE
+from chrome_control import (
+    POST_DELETED,
+    POST_NOTICE_STATES,
+    POST_SUSPENDED,
+    POST_UNAVAILABLE,
+    READ_ADD_BOOKMARK,
+    READ_BOOKMARK_STATE,
+    READ_REMOVE_BOOKMARK,
+    UNBOOKMARK_CONCURRENCY,
+)
 from scripts.desktop import launcher
 from scripts.desktop.launcher import ShutdownGate, can_close_website
 from scripts.diagnostics.bookmark_sync_diagnostic import (
@@ -258,7 +267,7 @@ class AppTests(TestCase):
         self.addCleanup(list_token_path.stop)
         database.init_db()
         self.client = self.project.app.test_client()
-        self.client.get("/sync")
+        self.client.get("/")
         with self.client.session_transaction() as session:
             self.csrf = session["csrf_token"]
 
@@ -401,14 +410,34 @@ class AppTests(TestCase):
 
     def test_quitting_a_batch_finishes_only_the_current_removal(self):
         project = self.project
-        for post in ("101", "102"):
+        window = UNBOOKMARK_CONCURRENCY
+        tweet_ids = [str(101 + index) for index in range(window + 1)]
+        for post in tweet_ids:
             database.save_bookmark({"tweet_id": post})
         stop = Event()
-        def confirm(post):
-            self.assertEqual(post, "101")
+        started = []
+        started_lock = Lock()
+        window_ready = Event()
+        release = Event()
+
+        def confirm(post, **_kwargs):
             self.assertTrue(database.deletion_needs_check(post))
-            stop.set()
+            with started_lock:
+                started.append(post)
+                if len(started) >= window:
+                    stop.set()
+                    window_ready.set()
+            self.assertTrue(release.wait(3))
             return True
+
+        finished = Event()
+
+        def run_worker():
+            try:
+                project.delete_bookmarks_worker(tweet_ids)
+            finally:
+                finished.set()
+
         with (
             patch.object(project, "delete_job", {"status": "running", "resolved_ids": []}),
             patch.object(project, "shutdown_requested", stop),
@@ -416,30 +445,55 @@ class AppTests(TestCase):
             patch.object(project, "x_delete_bookmark", side_effect=confirm) as remote,
         ):
             project.x_operation_lock.acquire()
-            project.delete_bookmarks_worker(["101", "102"])
+            worker = ThreadPoolExecutor(max_workers=1)
+            try:
+                worker.submit(run_worker)
+                self.assertTrue(window_ready.wait(3))
+                with started_lock:
+                    self.assertEqual(set(started), set(tweet_ids[:-1]))
+                release.set()
+                self.assertTrue(finished.wait(3))
+            finally:
+                release.set()
+                worker.shutdown(wait=True)
             self.assertFalse(project.x_operation_lock.locked())
-            self.assertEqual(project.get_delete_job()["resolved_ids"], ["101"])
-            remote.assert_called_once_with("101")
-        self.assertEqual(database.get_bookmark_ids(), {"102"})
+            self.assertEqual(set(project.get_delete_job()["resolved_ids"]), set(tweet_ids[:-1]))
+            self.assertEqual({call.args[0] for call in remote.call_args_list}, set(tweet_ids[:-1]))
+        self.assertEqual(database.get_bookmark_ids(), {tweet_ids[-1]})
 
     def test_hidden_conflicting_and_unrelated_controls_are_rejected(self):
         import chrome_control
         from x_web import XWebError
-        remove, add = MagicMock(), MagicMock()
-        with patch.object(chrome_control, "bookmark_buttons", return_value=(remove, add)):
-            for counts, visible, matches in (
-                ((0, 0), True, True), ((1, 1), True, True), ((2, 0), True, True),
-                ((1, 0), False, True), ((0, 1), False, True),
-                ((1, 0), True, False), ((0, 1), True, False),
-            ):
-                with self.subTest(counts=counts, visible=visible, matches=matches):
-                    remove.count.return_value, add.count.return_value = counts
-                    for locator in (remove, add):
-                        button = locator.first.element_handle.return_value
-                        button.is_visible.return_value = visible
-                        button.evaluate.return_value = matches
-                    with self.assertRaises(XWebError):
-                        chrome_control.confirmed_control(Mock(), "123")
+        article = Mock()
+        owner = Mock()
+        article.element_handle.return_value = owner
+
+        def locator_for(handles):
+            locator = MagicMock()
+            locator.count.return_value = len(handles)
+            locator.nth.side_effect = lambda index: SimpleNamespace(
+                element_handle=Mock(return_value=handles[index])
+            )
+            return locator
+
+        for counts, visible, matches in (
+            ((0, 0), True, True), ((1, 1), True, True), ((2, 0), True, True),
+            ((1, 0), False, True), ((0, 1), False, True),
+            ((1, 0), True, False), ((0, 1), True, False),
+        ):
+            with self.subTest(counts=counts, visible=visible, matches=matches):
+                remove = [Mock() for _ in range(counts[0])]
+                add = [Mock() for _ in range(counts[1])]
+                for button in remove + add:
+                    button.is_visible.return_value = visible
+                    button.evaluate.side_effect = lambda script, arg, matches=matches: (
+                        True if script.startswith("(button, article)") else matches
+                    )
+                article.locator.side_effect = lambda selector, remove=remove, add=add: locator_for(
+                    remove if "removeBookmark" in selector or "aria-pressed=\"true\"" in selector else add
+                )
+                with self.assertRaises(XWebError):
+                    chrome_control.confirmed_control(article, "123")
 
     def test_chrome_error_does_not_persist_browser_details(self):
         import chrome_control
@@ -458,19 +512,23 @@ class AppTests(TestCase):
         database.save_bookmark({"tweet_id": "216"})
         with (
             patch.object(chrome_control, "sync_playwright") as playwright,
-            patch.object(chrome_control, "bookmark_buttons") as controls,
+            patch.object(chrome_control, "wait_for_confirmed_control") as ready,
+            patch.object(chrome_control, "resolve_target_article") as current,
+            patch.object(chrome_control, "confirmed_control") as confirmed,
         ):
             page = MagicMock(url="https://x.com/i/status/216")
             page.goto.return_value.status = 200
+            page.evaluate.return_value = "bookmarked"
             browser = playwright.return_value.__enter__.return_value.chromium.connect_over_cdp.return_value
             browser.contexts = [SimpleNamespace(new_page=lambda: page)]
-            remove, add = MagicMock(), MagicMock()
-            controls.return_value = (remove, add)
-            remove.count.side_effect = [1, 0]
-            add.count.side_effect = [0, 1]
-            self.assertEqual(self.project.remove_one_bookmark("216")[1], 200)
-            remove.first.element_handle.return_value.click.assert_called_once()
-            add.first.element_handle.return_value.evaluate.assert_called_once()
+            article, control = Mock(), Mock()
+            ready.return_value = (article, True, control)
+            current.return_value = article
+            confirmed.return_value = (False, Mock())
+            with patch.object(chrome_control, "confirm_bookmark_removed", return_value=True):
+                self.assertEqual(self.project.remove_one_bookmark("216")[1], 200)
+            control.click.assert_called_once()
+            control.scroll_into_view_if_needed.assert_called()
             self.assertFalse(database.bookmark_exists("216"))
 
     def test_account_mismatch_cannot_remove_or_archive(self):
@@ -480,11 +538,12 @@ class AppTests(TestCase):
         with (
             patch.object(chrome_control, "sync_playwright") as playwright,
             patch.object(chrome_control, "current_x_account", return_value="other"),
-            patch.object(chrome_control, "bookmark_buttons") as controls,
+            patch.object(chrome_control, "wait_for_confirmed_control") as controls,
         ):
             page = MagicMock(url="https://x.com/i/status/214")
             page.is_closed.return_value = False
             page.goto.return_value.status = 200
+            page.evaluate.return_value = "bookmarked"
             browser = playwright.return_value.__enter__.return_value.chromium.connect_over_cdp.return_value
             browser.contexts = [SimpleNamespace(new_page=lambda: page)]
             message, code = self.project.remove_one_bookmark("214")
@@ -528,7 +587,10 @@ class AppTests(TestCase):
         from ui_strings import english
         database.save_bookmark({"tweet_id": "441", "author_id": "101", "text": "Read later"})
         self.client.get("/settings/language/en/index")
-        for path in ["/", "/sync", "/trash", "/following"]:
+        sync_redirect = self.client.get("/sync")
+        self.assertEqual(sync_redirect.status_code, 302)
+        self.assertTrue(sync_redirect.headers["Location"].endswith("/#sync"))
+        for path in ["/", "/trash", "/following"]:
             page = self.client.get(path)
             self.assertEqual(page.status_code, 200)
             html = page.get_data(as_text=True)
@@ -671,9 +733,15 @@ class AppTests(TestCase):
             self.assertEqual(job["local_removed"],2)
             self.assertEqual(job["removed"],0)
             self.assertEqual(job["failed_id"],"43")
-            click.assert_called_once_with("43")
+            self.assertEqual([call.args[0] for call in click.call_args_list], ["43"])
         self.assertEqual(database.get_bookmark_ids(), {"43"})
         self.assertEqual(database.import_remote_bookmarks(["41","42"],observed_at=datetime.now(timezone.utc).isoformat()),0)
+        with patch.object(project, "x_delete_bookmark", return_value=POST_UNAVAILABLE) as unavailable:
+            self.assertEqual(project.remove_one_bookmark("43"), (project.LOCAL_REMOVED, 200))
+            unavailable.assert_called_once()
+        self.assertFalse(database.bookmark_exists("43"))
+        self.assertEqual(database.get_deleted_bookmarks()[0]["x_sync_status"], "local_unavailable")
+        self.assertEqual(database.import_remote_bookmarks(["43"],observed_at=datetime.now(timezone.utc).isoformat()),0)
         self.assertIn("仅本地移除",self.client.get("/trash").get_data(as_text=True))
         self.assertTrue(database.restore_deleted_bookmark("41"))
         self.assertEqual(database.get_bookmark_batch(["41"])[0]["text"],"archive me")
@@ -681,21 +749,18 @@ class AppTests(TestCase):
 
     def test_live_post_notice_requires_explicit_reason(self):
         import chrome_control
-        with patch.object(chrome_control, "sync_playwright") as driver, patch.object(chrome_control, "bookmark_buttons") as buttons:
+        with patch.object(chrome_control, "sync_playwright") as driver, patch.object(chrome_control, "wait_for_confirmed_control") as buttons:
             page = MagicMock(url="https://x.com/i/status/50")
             browser = driver.return_value.__enter__.return_value.chromium.connect_over_cdp.return_value
             browser.contexts = [SimpleNamespace(new_page=lambda: page)]
             page.goto.return_value.status = 404
             for reason in (POST_UNAVAILABLE, POST_SUSPENDED, POST_DELETED):
-                page.wait_for_function.return_value.json_value.return_value = reason
+                page.evaluate.return_value = reason
                 database.save_bookmark({"tweet_id":"50"})
                 result = self.project.remove_one_bookmark("50")
-                if reason == POST_UNAVAILABLE:
-                    self.assertEqual(result[1],502)
-                    self.assertTrue(database.bookmark_exists("50"))
-                else:
-                    self.assertEqual(result, (self.project.LOCAL_REMOVED,200))
-                    self.assertFalse(database.bookmark_exists("50"))
+                self.assertEqual(result, (self.project.LOCAL_REMOVED,200))
+                self.assertFalse(database.bookmark_exists("50"))
+                self.assertEqual(database.get_deleted_bookmarks()[0]["x_sync_status"], "local_unavailable")
             buttons.assert_not_called()
 
     def test_lost_click_confirmation_uses_one_read_only_check(self):
@@ -1051,21 +1116,22 @@ class AppTests(TestCase):
         html = self.client.get("/?category=uncategorized").get_data(as_text=True)
         self.assertIn("Legacy active", html)
 
-    def test_background_deletion_continues_after_submission_and_stops_at_failure(self):
+    def test_background_deletion_continues_after_submission_and_records_failure(self):
         project = self.project
         for tweet_id in ("121", "122", "123"):
             database.save_bookmark({"tweet_id": tweet_id})
         started, resume, finished = Event(), Event(), Event()
         worker = project.delete_bookmarks_worker
 
-        def remote(tweet_id):
+        def remote(tweet_id, **_kwargs):
             if tweet_id == "121":
                 started.set()
                 if not resume.wait(3):
                     raise RuntimeError("fixture did not resume")
                 return True
-            else:
+            if tweet_id == "122":
                 raise project.XWebError("测试失败")
+            return True
 
         def run_worker(ids):
             try:
@@ -1083,7 +1149,9 @@ class AppTests(TestCase):
             try:
                 self.assertEqual(response.status_code, 202)
                 self.assertTrue(started.wait(3))
-                self.assertEqual(self.client.get("/delete-bookmarks/status").json["resolved_ids"], ["120"])
+                in_progress = self.client.get("/delete-bookmarks/status").json
+                self.assertIn("120", in_progress["resolved_ids"])
+                self.assertNotIn("121", in_progress["resolved_ids"])
                 self.assertEqual(self.client.post("/delete-bookmarks/start", data=form).status_code, 409)
                 self.assertEqual(self.client.post("/delete-bookmark", data={
                     "csrf_token": self.csrf, "tweet_id": "123",
@@ -1095,14 +1163,69 @@ class AppTests(TestCase):
             result = project.app.test_client().get("/delete-bookmarks/status").json
             self.assertEqual(result["id"], response.json["id"])
             self.assertEqual(result["status"], "failed")
-            self.assertEqual(result["resolved_ids"], ["120", "121"])
-            self.assertEqual(result["removed"], 1)
+            self.assertEqual(set(result["resolved_ids"]), {"120", "121", "123"})
+            self.assertEqual(result["removed"], 2)
             self.assertEqual(result["failed_id"], "122")
+            self.assertEqual(result["failed_ids"], ["122"])
             self.assertEqual(result["total"], 4)
-            self.assertEqual([call.args[0] for call in cancel.call_args_list], ["121", "122"])
-            self.assertEqual(database.get_bookmark_ids(), {"122", "123"})
+            self.assertEqual({call.args[0] for call in cancel.call_args_list}, {"121", "122", "123"})
+            self.assertEqual(database.get_bookmark_ids(), {"122"})
             self.assertEqual({row["tweet_id"]: row["x_sync_status"] for row in database.get_deleted_bookmarks()},
-                             {"121": "synced", "122": "error"})
+                             {"121": "synced", "122": "error", "123": "synced"})
+            self.assertEqual(database.get_unbookmark_failure_ids(), ["122"])
+            self.assertEqual(database.get_last_unbookmark_retry_ids(), ["122"])
+            home = self.client.get("/").get_data(as_text=True)
+            self.assertIn('<details class="panel unbookmark-failures" id="unbookmark-failures"', home)
+            self.assertNotIn('id="unbookmark-failures" open', home)
+            self.assertIn("取消收藏失败记录", home)
+            self.assertIn("重试上一轮取消失败项", home)
+            self.assertIn("重试全部取消失败项", home)
+            self.assertIn("122", home)
+            failed_at = next(row["deleted_at"] for row in database.get_deleted_bookmarks() if row["tweet_id"] == "122")
+            shown = self.project.format_sqlite_datetime(failed_at)
+            self.assertIn(shown, home)
+            self.assertNotEqual(shown, failed_at)
+
+    def test_unbookmark_retry_buttons_use_saved_failures(self):
+        project = self.project
+        for tweet_id in ("201", "202", "203"):
+            database.save_bookmark({"tweet_id": tweet_id, "url": f"https://x.com/demo/status/{tweet_id}"})
+        database.prepare_delete("201")
+        database.fail_delete("201", "旧失败")
+        with patch.object(project, "x_delete_bookmark", side_effect=project.XWebError("测试失败")):
+            self.client.post("/delete-bookmark", data={"csrf_token": self.csrf, "tweet_id": "202"},
+                             headers={"Accept": "application/json"})
+        self.assertEqual(set(database.get_unbookmark_failure_ids()), {"201", "202"})
+        self.assertEqual(database.get_last_unbookmark_retry_ids(), ["202"])
+
+        started = []
+        finished = Event()
+        def capture(ids):
+            started.append(list(ids))
+            project.x_operation_lock.release()
+            finished.set()
+
+        with patch.object(project, "delete_bookmarks_worker", side_effect=capture):
+            last = self.client.post("/delete-bookmarks/retry", data={"csrf_token": self.csrf, "scope": "last"})
+            self.assertEqual(last.status_code, 202)
+            self.assertTrue(finished.wait(3))
+            self.assertEqual(started[-1], ["202"])
+            finished.clear()
+            every = self.client.post("/delete-bookmarks/retry", data={"csrf_token": self.csrf, "scope": "all"})
+            self.assertEqual(every.status_code, 202)
+            self.assertTrue(finished.wait(3))
+            self.assertEqual(set(started[-1]), {"201", "202"})
+            self.assertEqual(started[-1][0], database.get_unbookmark_failure_ids()[0])
+        denied = self.client.post("/delete-bookmarks/retry", data={"scope": "all"})
+        self.assertEqual(denied.status_code, 400)
+
+    def test_old_library_creates_unbookmark_retry_table(self):
+        with database.database_session() as conn:
+            conn.execute("DROP TABLE last_unbookmark_batch")
+        database.init_db()
+        database.save_bookmark({"tweet_id": "301"})
+        database.save_last_unbookmark_batch(["301"])
+        self.assertEqual(database.get_last_unbookmark_retry_ids(), ["301"])
 
     def test_lost_confirmation_rechecks_without_clicking_again(self):
         database.save_bookmark({"tweet_id": "824"})
@@ -1116,12 +1239,21 @@ class AppTests(TestCase):
             browser.contexts = [SimpleNamespace(new_page=lambda: page)]
             page.goto.return_value.status = 200
             page.url = "https://x.com/i/status/824"
-            remove, add = MagicMock(), MagicMock()
-            remove.count.side_effect = [1, 1, 0]
-            add.count.side_effect = [0, 0, 1]
-            control = remove.first.element_handle.return_value
-            add.first.wait_for.side_effect = chrome_control.PlaywrightTimeoutError("fixture timeout")
-            with patch.object(chrome_control, "bookmark_buttons", return_value=(remove, add)):
+            page.evaluate.return_value = "bookmarked"
+            article, control = Mock(), Mock()
+            with (
+                patch.object(chrome_control, "STATE_TIMEOUT", 0),
+                patch.object(chrome_control, "wait_for_stable_bookmark_state", return_value="bookmarked"),
+                patch.object(chrome_control, "wait_for_confirmed_control", side_effect=[
+                    (article, True, control),
+                    (article, True, control),
+                    (article, True, control),
+                    (article, False, Mock()),
+                ]),
+                patch.object(chrome_control, "confirm_bookmark_removed", return_value=False),
+                patch.object(chrome_control, "resolve_target_article", return_value=article),
+                patch.object(chrome_control, "confirmed_control", return_value=(True, control)),
+            ):
                 response = self.client.post("/delete-bookmark", data=payload, headers=headers)
                 self.assertEqual(response.status_code, 502)
                 self.assertIn("待核对", response.json["message"])
@@ -1429,3 +1561,293 @@ class AppTests(TestCase):
         self.assertEqual(error.mimetype, "text/plain")
         self.project.TOKEN_FILE.write_text(json.dumps({"access_token": "fixture", "expires_at": 1}))
         self.assertIn("X OAuth 令牌已过期", self.client.get("/").get_data(as_text=True))
+
+
+def post_page(*cells):
+    body = "".join(f'<div data-testid="cellInnerDiv">{cell}</div>' for cell in cells)
+    return (
+        "<!doctype html><html><body><main>"
+        f'<div data-testid="primaryColumn">{body}</div>'
+        "</main></body></html>"
+    )
+
+
+def tombstone_article(notice):
+    return (
+        "<article role='article' tabindex='-1'>"
+        f"<div><span><span><span>{notice} </span></span>"
+        "<a href='https://help.x.com/rules-and-policies/notices-on-x' role='link'>"
+        "<span>Learn more</span></a></span></div></article>"
+    )
+
+
+def live_article(tweet_id, text="saved post", quote="", hidden=False):
+    style = " style='display:flex;width:0;height:0;overflow:hidden'" if hidden else ""
+    return (
+        f"<article role='article' tabindex='-1'{style}>"
+        f"<a href='https://x.com/demo/status/{tweet_id}'>1h</a>"
+        f"<div>{text}</div>"
+        "<button aria-label='94 Bookmarks. Bookmarked' aria-pressed='true'>Bookmarked</button>"
+        f"{quote}</article>"
+    )
+
+
+class BookmarkNoticeTests(TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from playwright.sync_api import Error as PlaywrightError
+        from playwright.sync_api import sync_playwright
+
+        cls.playwright = sync_playwright().start()
+        try:
+            try:
+                cls.browser = cls.playwright.chromium.launch(channel="chrome", headless=True)
+            except PlaywrightError:
+                cls.browser = cls.playwright.chromium.launch(headless=True)
+        except PlaywrightError as exc:
+            cls.playwright.stop()
+            raise AssertionError("需要 Chrome 或 Playwright Chromium 才能核对帖子提示识别。") from exc
+        cls.page = cls.browser.new_page()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.page.close()
+        cls.browser.close()
+        cls.playwright.stop()
+
+    def read_state(self, tweet_id, html):
+        self.page.route("https://x.com/**", lambda route: route.fulfill(
+            status=200, content_type="text/html; charset=utf-8", body=html,
+        ))
+        try:
+            self.page.goto(f"https://x.com/i/web/status/{tweet_id}", wait_until="domcontentloaded")
+            return self.page.evaluate(READ_BOOKMARK_STATE, {
+                "tweetId": tweet_id,
+                "remove": READ_REMOVE_BOOKMARK,
+                "add": READ_ADD_BOOKMARK,
+                "postNotices": POST_NOTICE_STATES,
+                "allowBookmarkState": True,
+            })
+        finally:
+            self.page.unroute("https://x.com/**")
+
+    def test_unavailable_notice_with_learn_more_is_recognized(self):
+        html = post_page(tombstone_article("This post is unavailable."))
+        self.assertEqual(self.read_state("50", html), POST_UNAVAILABLE)
+
+    def test_suspended_notice_inside_tombstone_article_is_recognized(self):
+        html = post_page(tombstone_article("This post is from a suspended account."))
+        self.assertEqual(self.read_state("50", html), POST_SUSPENDED)
+
+    def test_deleted_notice_inside_tombstone_article_is_recognized(self):
+        html = post_page(tombstone_article("This Post was deleted by the Post author."))
+        self.assertEqual(self.read_state("50", html), POST_DELETED)
+
+    def test_legacy_notice_above_the_post_is_still_recognized(self):
+        html = post_page("<div><span>This post is from a suspended account.</span></div>")
+        self.assertEqual(self.read_state("50", html), POST_SUSPENDED)
+
+    def test_quoted_unavailable_notice_does_not_override_live_bookmark(self):
+        html = post_page(live_article("50", quote=tombstone_article("This post is unavailable.")))
+        self.assertEqual(self.read_state("50", html), "bookmarked")
+
+    def test_quoted_tombstone_is_ignored_before_permalink_appears(self):
+        loading = (
+            "<article role='article'><div>saved post still loading</div>"
+            f"{tombstone_article('This post is unavailable.')}</article>"
+        )
+        self.assertIsNone(self.read_state("50", post_page(loading)))
+
+    def test_thread_ancestor_does_not_hide_requested_tombstone(self):
+        html = post_page(
+            live_article("49", text="parent post"),
+            tombstone_article("This post is from a suspended account."),
+        )
+        self.assertEqual(self.read_state("50", html), POST_SUSPENDED)
+
+    def test_missing_page_notice_without_primary_column_is_recognized(self):
+        html = (
+            "<!doctype html><html><body><main>"
+            "<h1>Page not found</h1>"
+            "<div><div>Hmm...this page doesn’t exist. Try searching for something else.</div>"
+            "<span>Search</span></div>"
+            "</main></body></html>"
+        )
+        self.assertEqual(self.read_state("50", html), POST_DELETED)
+
+    def test_nested_quote_tombstone_is_ignored_while_requested_post_loads(self):
+        html = post_page(
+            live_article("49", text="parent post", quote=tombstone_article("This Post was deleted by the Post author.")),
+            "<article role='article'><div>saved post still loading</div></article>",
+        )
+        self.assertIsNone(self.read_state("50", html))
+
+    def test_nested_quote_does_not_hide_requested_tombstone(self):
+        html = post_page(
+            live_article("49", text="parent post", quote=tombstone_article("This post is unavailable.")),
+            tombstone_article("This post is from a suspended account."),
+        )
+        self.assertEqual(self.read_state("50", html), POST_SUSPENDED)
+
+    def test_edited_post_history_link_still_reads_bookmark_state(self):
+        html = post_page(
+            "<article role='article' tabindex='-1'>"
+            "<a href='https://x.com/demo/status/50/history'>Last edited</a>"
+            "<a href='https://x.com/demo/status/50/analytics'>12 Views</a>"
+            "<button aria-label='94 Bookmarks. Bookmarked' aria-pressed='true'>Bookmarked</button>"
+            "</article>"
+        )
+        self.assertEqual(self.read_state("50", html), "bookmarked")
+
+    def test_work_page_falls_back_when_background_target_is_unavailable(self):
+        import chrome_control
+        page = object()
+        context = SimpleNamespace(new_page=lambda: page)
+        browser = SimpleNamespace()
+        self.assertIs(chrome_control.open_work_page(browser, context), page)
+
+    def test_live_bookmark_still_reads_without_primary_column(self):
+        html = (
+            "<!doctype html><html><body><main>"
+            f"{live_article('50')}"
+            "</main></body></html>"
+        )
+        self.assertEqual(self.read_state("50", html), "bookmarked")
+
+    def load_post(self, tweet_id, html):
+        self.page.route("https://x.com/**", lambda route: route.fulfill(
+            status=200, content_type="text/html; charset=utf-8", body=html,
+        ))
+        self.page.goto(f"https://x.com/i/web/status/{tweet_id}", wait_until="domcontentloaded")
+
+    def test_edited_post_history_link_still_finds_bookmark_control(self):
+        import chrome_control
+        html = post_page(
+            "<article role='article' tabindex='-1'>"
+            "<a href='https://x.com/demo/status/50/history'>Last edited</a>"
+            "<button aria-label='94 Bookmarks. Bookmarked' aria-pressed='true'>Bookmarked</button>"
+            "</article>"
+        )
+        self.load_post("50", html)
+        try:
+            article = chrome_control.resolve_target_article(self.page, "50")
+            self.assertIsNotNone(article)
+            self.assertTrue(chrome_control.confirmed_control(article, "50")[0])
+        finally:
+            self.page.unroute("https://x.com/**")
+
+    def test_longer_status_id_is_not_treated_as_the_requested_post(self):
+        html = post_page(
+            "<article role='article' tabindex='-1'>"
+            "<a href='https://x.com/demo/status/501/history'>Last edited</a>"
+            "<button aria-label='94 Bookmarks. Bookmarked' aria-pressed='true'>Bookmarked</button>"
+            "</article>"
+        )
+        self.assertIsNone(self.read_state("50", html))
+
+    def test_hidden_hydration_clone_does_not_block_visible_bookmark_control(self):
+        import chrome_control
+        html = post_page(live_article("50", hidden=True), live_article("50"))
+        self.load_post("50", html)
+        try:
+            article = chrome_control.resolve_target_article(self.page, "50")
+            self.assertIsNotNone(article)
+            self.assertTrue(article.is_visible())
+            bookmarked, control = chrome_control.confirmed_control(article, "50")
+            self.assertTrue(bookmarked)
+            self.assertTrue(control.is_visible())
+            ready = chrome_control.wait_for_confirmed_control(self.page, "50", 1000)
+            self.assertTrue(ready[1])
+        finally:
+            self.page.unroute("https://x.com/**")
+
+    def test_hidden_duplicate_button_inside_visible_post_is_ignored(self):
+        import chrome_control
+        html = post_page(
+            "<article role='article' tabindex='-1'>"
+            "<a href='https://x.com/demo/status/50'>1h</a>"
+            "<button aria-label='94 Bookmarks. Bookmarked' aria-pressed='true'>Bookmarked</button>"
+            "<button aria-label='94 Bookmarks. Bookmarked' aria-pressed='true' hidden>Bookmarked</button>"
+            "</article>"
+        )
+        self.load_post("50", html)
+        try:
+            article = chrome_control.resolve_target_article(self.page, "50")
+            self.assertTrue(chrome_control.confirmed_control(article, "50")[0])
+        finally:
+            self.page.unroute("https://x.com/**")
+
+    def test_quoted_bookmark_button_is_ignored_on_visible_post(self):
+        import chrome_control
+        quote = (
+            "<article role='article'>"
+            "<a href='https://x.com/other/status/99'>quoted</a>"
+            "<button aria-label='Bookmark' aria-pressed='false'>Bookmark</button>"
+            "</article>"
+        )
+        html = post_page(live_article("50", quote=quote))
+        self.load_post("50", html)
+        try:
+            article = chrome_control.resolve_target_article(self.page, "50")
+            self.assertTrue(chrome_control.confirmed_control(article, "50")[0])
+        finally:
+            self.page.unroute("https://x.com/**")
+
+    def test_two_visible_copies_of_the_same_post_are_rejected(self):
+        import chrome_control
+        html = post_page(live_article("50"), live_article("50", text="second copy"))
+        self.load_post("50", html)
+        try:
+            self.assertIsNone(chrome_control.resolve_target_article(self.page, "50"))
+        finally:
+            self.page.unroute("https://x.com/**")
+
+    def test_reader_waits_until_bookmark_state_stays_put(self):
+        import chrome_control
+        html = post_page("<article role='article'><div>loading</div></article>")
+        self.load_post("50", html)
+        try:
+            self.page.evaluate("""() => {
+                setTimeout(() => {
+                    document.querySelector('main [data-testid="primaryColumn"]').innerHTML = `
+                        <article role="article" tabindex="-1">
+                            <a href="https://x.com/demo/status/50">1h</a>
+                            <button aria-label="94 Bookmarks. Bookmarked" aria-pressed="true">Bookmarked</button>
+                        </article>`;
+                }, 250);
+            }""")
+            self.assertEqual(chrome_control.wait_for_stable_bookmark_state(self.page, "50", 3000), "bookmarked")
+        finally:
+            self.page.unroute("https://x.com/**")
+
+    def test_bookmark_button_below_the_viewport_is_scrolled_into_view(self):
+        import chrome_control
+        html = post_page(
+            "<div style='height:1400px'></div>" + live_article("50")
+        )
+        self.load_post("50", html)
+        try:
+            article, bookmarked, control = chrome_control.wait_for_confirmed_control(self.page, "50", 2000)
+            self.assertTrue(bookmarked)
+            box = control.bounding_box()
+            self.assertIsNotNone(box)
+            self.assertGreaterEqual(box["y"], 0)
+            self.assertLess(box["y"] + box["height"], self.page.viewport_size["height"])
+        finally:
+            self.page.unroute("https://x.com/**")
+
+    def test_removal_confirmation_requires_a_stable_unbookmarked_control(self):
+        import chrome_control
+        html = post_page(live_article("50"))
+        self.load_post("50", html)
+        try:
+            self.assertFalse(chrome_control.confirm_bookmark_removed(self.page, "50", 400))
+            self.page.evaluate("""() => {
+                const button = document.querySelector('button');
+                button.setAttribute('aria-label', 'Bookmark');
+                button.setAttribute('aria-pressed', 'false');
+                button.setAttribute('data-testid', 'bookmark');
+            }""")
+            self.assertTrue(chrome_control.confirm_bookmark_removed(self.page, "50", 2000))
+        finally:
+            self.page.unroute("https://x.com/**")

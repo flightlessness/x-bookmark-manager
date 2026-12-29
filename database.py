@@ -9,9 +9,10 @@ CONTENT_TYPE_NAMES = {"text": "文字", "photo": "图文", "video": "视频", "a
 
 
 def get_connection():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 10000")
     return conn
 
 
@@ -32,6 +33,23 @@ def set_lan_password_required(required):
         conn.execute("""
             INSERT INTO lan_access_settings (id, password_required) VALUES (1, ?)
             ON CONFLICT(id) DO UPDATE SET password_required = excluded.password_required
+        """, (int(required),))
+
+
+def tailscale_password_required():
+    with closing(get_connection()) as conn:
+        row = conn.execute(
+            "SELECT tailscale_password_required FROM lan_access_settings WHERE id = 1"
+        ).fetchone()
+        return row is None or bool(row["tailscale_password_required"])
+
+
+def set_tailscale_password_required(required):
+    with database_session() as conn:
+        conn.execute("""
+            INSERT INTO lan_access_settings (id, password_required, tailscale_password_required)
+            VALUES (1, 1, ?)
+            ON CONFLICT(id) DO UPDATE SET tailscale_password_required = excluded.tailscale_password_required
         """, (int(required),))
 
 
@@ -108,9 +126,18 @@ def init_db():
         conn.execute("""
             CREATE TABLE IF NOT EXISTS lan_access_settings (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
-                password_required INTEGER NOT NULL CHECK (password_required IN (0, 1))
+                password_required INTEGER NOT NULL CHECK (password_required IN (0, 1)),
+                tailscale_password_required INTEGER NOT NULL DEFAULT 1
+                    CHECK (tailscale_password_required IN (0, 1))
             )
         """)
+        lan_columns = {row["name"] for row in conn.execute("PRAGMA table_info(lan_access_settings)")}
+        if "tailscale_password_required" not in lan_columns:
+            conn.execute("""
+                ALTER TABLE lan_access_settings
+                ADD COLUMN tailscale_password_required INTEGER NOT NULL DEFAULT 1
+                    CHECK (tailscale_password_required IN (0, 1))
+            """)
         conn.execute("""
             CREATE TABLE IF NOT EXISTS bookmark_categories (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -576,6 +603,7 @@ def get_all_bookmarks():
 
 
 SKIP_REASONS = frozenset({"deleted", "suspended"})
+LOCAL_ARCHIVE_REASONS = frozenset({"deleted", "suspended", "unavailable"})
 FETCHABLE = """COALESCE(x_post_unavailable_reason,'') NOT IN ('deleted','suspended')
                AND COALESCE(metadata_skip_reason,'') NOT IN ('deleted','suspended')"""
 
@@ -604,6 +632,25 @@ def get_fetch_candidates(retry=False, limit=None, *, last_only=False):
         return [dict(row) for row in rows]
 
 
+MISSING_DETAILS = """(
+    metadata_status != 'success'
+    OR TRIM(COALESCE(author_name, '')) = ''
+    OR TRIM(COALESCE(author_username, '')) = ''
+    OR TRIM(COALESCE(text, '')) = ''
+)"""
+
+
+def get_missing_detail_candidates(limit=None):
+    with database_session() as conn:
+        rows = conn.execute(f"""
+            SELECT * FROM bookmarks
+            WHERE {FETCHABLE} AND {MISSING_DETAILS}
+            ORDER BY source_order ASC, imported_at DESC
+            LIMIT ?
+        """, (-1 if limit is None else limit,)).fetchall()
+        return [dict(row) for row in rows]
+
+
 def get_metadata_counts():
     with database_session() as conn:
         return dict(conn.execute(f"""
@@ -612,7 +659,8 @@ def get_metadata_counts():
                    COUNT(*) FILTER (WHERE metadata_status = 'error' AND {FETCHABLE}) AS error,
                    COUNT(*) FILTER (WHERE metadata_status = 'error' AND {FETCHABLE}
                        AND tweet_id IN (SELECT tweet_id FROM last_fetch_failures)) AS last_failed,
-                   COUNT(*) FILTER (WHERE metadata_status != 'success' AND NOT ({FETCHABLE})) AS skipped
+                   COUNT(*) FILTER (WHERE metadata_status != 'success' AND NOT ({FETCHABLE})) AS skipped,
+                   COUNT(*) FILTER (WHERE {FETCHABLE} AND {MISSING_DETAILS}) AS missing
             FROM bookmarks
         """).fetchone())
 
@@ -651,6 +699,12 @@ def init_deleted_db():
         conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_deleted_at
             ON deleted_bookmarks(deleted_at)
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS last_unbookmark_batch (
+                tweet_id TEXT PRIMARY KEY,
+                position INTEGER NOT NULL
+            )
         """)
 
 
@@ -715,7 +769,7 @@ def finalize_delete(tweet_id, *, unavailable=None):
         snapshot = row["bookmark_data"]
         state = "synced"
         if unavailable is not None:
-            if unavailable not in SKIP_REASONS:
+            if unavailable not in LOCAL_ARCHIVE_REASONS:
                 raise ValueError("Unconfirmed unavailable post")
             item = json.loads(snapshot)
             if not item.get("metadata_skip_reason"):
@@ -753,6 +807,47 @@ def fail_delete(tweet_id, error, *, unknown=False):
             WHERE tweet_id = ?
         """, ("unknown" if unknown else "error", str(error)[:500], tweet_id))
         classify_bookmark(conn, tweet_id)
+
+
+UNBOOKMARK_FAILURE_STATUSES = ("error", "unknown", "pending")
+
+
+def save_last_unbookmark_batch(tweet_ids):
+    with database_session() as conn:
+        conn.execute("DELETE FROM last_unbookmark_batch")
+        conn.executemany(
+            "INSERT INTO last_unbookmark_batch (tweet_id, position) VALUES (?, ?)",
+            [(tweet_id, position) for position, tweet_id in enumerate(tweet_ids)],
+        )
+
+
+def get_last_unbookmark_retry_ids():
+    with database_session() as conn:
+        return [row["tweet_id"] for row in conn.execute("""
+            SELECT bookmarks.tweet_id
+            FROM last_unbookmark_batch
+            JOIN bookmarks ON bookmarks.tweet_id = last_unbookmark_batch.tweet_id
+            ORDER BY last_unbookmark_batch.position
+        """)]
+
+
+def get_unbookmark_failures():
+    with database_session() as conn:
+        rows = conn.execute("""
+            SELECT bookmarks.tweet_id, bookmarks.url, bookmarks.author_name,
+                   bookmarks.author_username, bookmarks.author_id,
+                   deleted_bookmarks.deleted_at, deleted_bookmarks.x_sync_status,
+                   deleted_bookmarks.x_sync_error
+            FROM bookmarks
+            JOIN deleted_bookmarks ON deleted_bookmarks.tweet_id = bookmarks.tweet_id
+            WHERE deleted_bookmarks.x_sync_status IN ('error', 'unknown', 'pending')
+            ORDER BY deleted_bookmarks.deleted_at DESC, bookmarks.tweet_id
+        """).fetchall()
+        return [dict(row) for row in rows]
+
+
+def get_unbookmark_failure_ids():
+    return [item["tweet_id"] for item in get_unbookmark_failures()]
 
 
 def archive_removed_x_bookmark(tweet_id, account, *, allow_legacy=False):

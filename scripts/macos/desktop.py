@@ -75,7 +75,10 @@ def check_runtime(data, lang, live):
         raise RuntimeError("List sync is not disabled")
     if marker not in client.get("/").get_data(as_text=True):
         raise RuntimeError("Language check failed")
-    for path in ("/sync", "/following", "/trash", "/static/bookmark-theme.css"):
+    sync = client.get("/sync")
+    if sync.status_code != 302 or not sync.headers.get("Location", "").endswith("/#sync"):
+        raise RuntimeError("Missing page or resource /sync")
+    for path in ("/following", "/trash", "/static/bookmark-theme.css"):
         if client.get(path).status_code != 200:
             raise RuntimeError("Missing page or resource " + path)
     link = "https://x.com/example/status/10001"

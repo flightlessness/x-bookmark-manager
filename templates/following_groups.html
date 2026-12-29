@@ -1,6 +1,5 @@
 {% from 'list_order.html' import order_button, order_field -%}
-<details id="following-groups" class="following-group-manager"{% if request.args.get('following_group_message') %} open{% endif %}>
-    <summary>{{ tr('管理分组') }}</summary>
+<div id="following-groups" class="following-group-manager home-tool-panel"{% if not request.args.get('following_group_message') %} hidden{% endif %}>
     {% if request.args.get('following_group_message') %}<p class="notice" role="status">{{ tr(request.args['following_group_message']) }}</p>{% endif %}
     <form class="category-form" action="{{ url_for('following_group_action') }}" method="post">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -22,4 +21,4 @@
     </form>
     {% endfor %}
     </div>
-</details>
+</div>

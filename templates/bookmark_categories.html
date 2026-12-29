@@ -27,27 +27,30 @@
     </a>
     {% endfor %}
 </nav>
-<details class="category-manager"{% if manage_categories %} open{% endif %}>
-    <summary>{{ tr('管理分类') }}</summary>
+<div class="category-manager">
     <form class="category-form" action="{{ url_for('manage_bookmark_categories') }}" method="post">
         {{ category_view_fields() }}
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <input type="text" name="name" aria-label="{{ tr('新分类名称') }}" placeholder="{{ tr('新分类名称') }}" maxlength="80" required>
         <button type="submit" name="action" value="create">{{ tr('新建分类') }}</button>
     </form>
-    {{ order_button('managed-categories') }}
-    <div id="managed-categories">
+    {% set selected = namespace(folder=none) %}
     {% for folder in categories %}
+        {% if selected_category == folder.id|string %}{% set selected.folder = folder %}{% endif %}
+    {% endfor %}
+    {% set selected_folder = selected.folder %}
+    {% if selected_folder %}
     <form class="category-form" action="{{ url_for('manage_bookmark_categories') }}" method="post">
         {{ category_view_fields() }}
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <input type="hidden" name="category_id" value="{{ folder.id }}">
-        <input type="text" name="name" aria-label="{{ folder.name }}{{ tr('的分类名称') }}" value="{{ folder.name }}" maxlength="80" required>
+        <input type="hidden" name="category_id" value="{{ selected_folder.id }}">
+        <input type="text" name="name" aria-label="{{ selected_folder.name }}{{ tr('的分类名称') }}" value="{{ selected_folder.name }}" maxlength="80" required>
         <button class="secondary" type="submit" name="action" value="rename">{{ tr('改名') }}</button>
         <button class="secondary" type="submit" name="action" value="delete" formnovalidate disabled
                 data-confirm="{{ tr('删除此分类？其中的收藏会移到「未分类」。') }}">{{ tr('删除分类') }}</button>
     </form>
-    {% endfor %}
-    </div>
-</details>
+    {% else %}
+    <span class="muted">{{ tr('选择一个分类后，可以改名或删除。') }}</span>
+    {% endif %}
+</div>
 {%- endmacro %}

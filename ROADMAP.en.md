@@ -2,11 +2,11 @@
 
 [简体中文](ROADMAP.md) · [Installation](README.en.md) · [User guide](GUIDE.en.md) · [Changelog](CHANGELOG.md)
 
-The main branch includes the v0.2.1 source changes. See Releases for published downloads.
+The current public download is v0.2.2. See Releases for published packages.
 
 ## Current focus
 
-The baseline is v0.2.0 on Apple silicon with macOS 26 and an existing Google Chrome installation. These are verification targets. Some checks still require a separate Mac or a test account.
+The baseline is Apple silicon with macOS 26 and an existing Google Chrome installation. These are verification targets. Some checks still require a separate Mac or a test account.
 
 | Priority | Acceptance criteria |
 | --- | --- |
@@ -15,7 +15,7 @@ The baseline is v0.2.0 on Apple silicon with macOS 26 and an existing Google Chr
 | 3 · Recovery | Test lost connectivity, expired sessions, rate limits, interrupted pagination and unexpected Chrome exits. Preserve local copies when results are uncertain and avoid duplicate operations. |
 | 4 · Upgrades | Verify categories, text and images after backup, restore and upgrade. Check both languages, download links, release contents and checksums against the source. |
 
-We plan to pause X List sync while keeping local following groups. The released v0.2.0 still exposes this option. Bookmark sync works independently of X Lists.
+X List sync is paused. Local following groups remain available. Bookmark sync works independently of X Lists.
 
 ## Checks still needed
 
@@ -26,4 +26,4 @@ We plan to pause X List sync while keeping local following groups. The released 
 
 Author filters and bulk removal already exist. A direct author action with a count preview remains an idea. Cards display saved text and covers. Expanded reading and multi-image views are also under consideration. Interface and external workflow tests need wider coverage.
 
-Other ideas include editable AI summaries and category suggestions, tags and media filters, personal notes and full-text search, file previews and export, resuming interrupted metadata jobs, and remote phone access over a private network.
+Other ideas include editable AI summaries and category suggestions, tags and media filters, personal notes and full-text search, file previews and export, and resuming interrupted metadata jobs. Tailscale can already open the Mac manager between your own devices. Do not enable Funnel.

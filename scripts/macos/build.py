@@ -18,8 +18,8 @@ from scripts.package_public import files
 CHANNEL = ""
 NAME = "X Bookmark Manager Dev" if CHANNEL else "X Bookmark Manager"
 BUNDLE_ID = "io.github.flightlessness.bookmarks" + (".dev" if CHANNEL else "")
-VERSION = "0.2.1"
-BUILD = "6"
+VERSION = "0.2.2"
+BUILD = "7"
 MIN_OS = "26.0"
 TAG = f"X-Bookmark-Manager-{VERSION}{CHANNEL}-mac-arm64"
 PY = f"python{sys.version_info.major}.{sys.version_info.minor}"

@@ -12,13 +12,13 @@
 
 ```sh
 python3 start.py --setup
-.venv/bin/python -m unittest discover -s tests -v
+.venv/bin/python -m unittest tests.test_manager tests.test_lan_access -v
 ```
 
 Windows 首行用 `py -3` 代替 `python3`，第二行用 `.venv\Scripts\python.exe` 作为解释器。模式 1 可验证链接去重、搜索和分类。模式 2 使用专用 Chrome，测试优先模拟 X 的成功、失败及响应丢失。真实写入只用指定测试帖。
 
 - [requirements.txt](requirements.txt) 固定 Flask、Playwright、python-dotenv 和 requests 的版本，开发依赖记录来自 Python 3.15。SQLite 使用 Python 标准库。
-- [配置示例](.env.example) 中的 `FLASK_SECRET_KEY` 是启动所需的密钥，也用于 Flask 会话。X OAuth 的客户端 ID、回调地址及 Chrome 调试地址按需配置。设置 `X_BOOKMARK_LAN_PASSWORD` 后，桌面启动器和 `python app.py` 使用 `app.LISTEN_HOST` 启用手机访问。`lan_access.py` 对非本机请求检查同一 Wi-Fi 网段、当前 Wi-Fi 地址及写请求来源。局域网密码验证默认开启，Mac 本机首页可以切换，状态保存在 SQLite，并保留配置中的密码。
+- [配置示例](.env.example) 中的 `FLASK_SECRET_KEY` 是启动所需的密钥，也用于 Flask 会话。X OAuth 的客户端 ID、回调地址及 Chrome 调试地址按需配置。设置 `X_BOOKMARK_LAN_PASSWORD` 后，桌面启动器和 `python app.py` 使用固定端口 8765 启用同一 Wi-Fi 和 Tailscale 访问。`lan_access.py` 对非本机请求检查来源。Wi-Fi 和 Tailscale 密码验证默认开启，可在 Mac 本机首页分别切换，状态保存在 SQLite，并保留配置中的密码。不要开启 Tailscale Funnel。
 - `app.py` 在导入时创建 Flask 应用并调用 `database.init_db()`，初始化收藏和回收站表。测试可以先导入 `database.py` 并设置临时 `DB_PATH`，再导入应用。
 
 ## 模块和调用关系
@@ -35,7 +35,7 @@ Windows 首行用 `py -3` 代替 `python3`，第二行用 `.venv\Scripts\python.
 | [bookmark_media.py](bookmark_media.py) | 将补全时取得的 X CDN 封面和头像保存到本机，首页和回收站优先使用本地图片。 |
 | [lan_access.py](lan_access.py) | 检查手机同 Wi-Fi 访问、身份验证和写请求来源。 |
 | [start.py](start.py) | 公开版入口。准备运行环境和本机配置，选择本地模式或专用 Chrome。 |
-| [following.py](following.py)、[x_list_sync.py](x_list_sync.py) | 本地关注分组与单独授权的 X List 同步。 |
+| [following.py](following.py)、[x_list_sync.py](x_list_sync.py) | 本地关注分组。X List 同步已暂停，保留已有绑定。 |
 | [bookmark_sync_diagnostic.py](scripts/diagnostics/bookmark_sync_diagnostic.py) | 按请求和响应游标验证收藏分页。跳转到 History 时合并分页链和 Bookmarks 标签中实际显示的帖子。 |
 | [.gitignore](.gitignore) | 排除本地密钥、数据库、备份、收藏导出、诊断报告和生成文件。 |
 
@@ -66,7 +66,7 @@ Windows 首行用 `py -3` 代替 `python3`，第二行用 `.venv\Scripts\python.
 
 ### X 收藏分页采集
 
-采集脚本通过已登录的 Chrome 打开 X 收藏页、滚动并观察网页发出的请求。首页链接打开 `GET /sync`。`POST /sync/start` 在后台采集并去重写入新增 ID，`GET /sync/status` 提供进度和结果，同一个 Chrome 调试地址同一时间只执行一轮采集。也可以从命令行生成诊断 JSON，通过 `POST /sync/preview` 预览，再经 `POST /sync/import` 确认新增。部分采集也能导入已读到的新增内容。
+采集脚本通过已登录的 Chrome 打开 X 收藏页、滚动并观察网页发出的请求。首页保留同步入口，`GET /sync` 会回到首页对应区块。`POST /sync/start` 在后台采集并去重写入新增 ID，`GET /sync/status` 提供进度和结果，同一个 Chrome 调试地址同一时间只执行一轮采集。也可以从命令行生成诊断 JSON，通过 `POST /sync/preview` 预览，再经 `POST /sync/import` 确认新增。部分采集也能导入已读到的新增内容。
 
 诊断脚本从首屏开始对齐请求游标和响应底部游标，识别 `Bookmarks` 和 `BookmarkTimeline`。新版 History 首屏可从文档内嵌响应取得。脚本优先在当前 X 页面沿已有请求的游标直接读后续分页，接口变化时沿用浏览器滚动采集。独立运行诊断脚本时如需改端口，请通过进程环境变量设置 `X_BOOKMARK_CDP_URL`。`complete` 要求明确的 Bottom 终止指令、终止页没有后续游标、链路没有未恢复的请求错误或链外响应。浏览器发生网络错误后，同一游标后续返回的有效分页可以补足这一页。重复游标空白页需要两次读到相同有序列表才标为 `probable_end`。滚动采集还需要页面显示的末尾与分页吻合。其他未验明的结尾保留 `incomplete`。报告预览和写入时都会按采集时间排除较早报告中的已取消收藏。
 

@@ -1,9 +1,14 @@
-<div class="theme-control">
+<nav class="site-nav" aria-label="{{ tr('页面导航') }}">
     <a href="{{ switch_url() }}" hreflang="{{ 'zh-CN' if ui_language() == 'en' else 'en' }}" lang="{{ 'zh-CN' if ui_language() == 'en' else 'en' }}">{{ '简体中文' if ui_language() == 'en' else 'English' }}</a>
-    <label for="bookmark-theme">{{ tr('外观') }}</label>
-    <select id="bookmark-theme">
-        <option value="system">{{ tr('跟随系统') }}</option>
-        <option value="light">{{ tr('浅色') }}</option>
-        <option value="dark">{{ tr('深色') }}</option>
-    </select>
-</div>
+    <details class="theme-menu" id="bookmark-theme">
+        <summary>{{ tr('外观') }}</summary>
+        <div class="theme-menu-list">
+            <button type="button" data-theme-choice="system">{{ tr('跟随系统') }}</button>
+            <button type="button" data-theme-choice="light">{{ tr('浅色') }}</button>
+            <button type="button" data-theme-choice="dark">{{ tr('深色') }}</button>
+        </div>
+    </details>
+    <a href="{{ url_for('following_home') }}">{{ tr('我的关注') }}</a>
+    <a href="/trash">{{ tr('回收站') }}</a>
+    {% if not config.get("LOCAL_ORGANIZE") %}<a href="{{ url_for('index', _anchor='sync') }}">{{ tr('同步 X 收藏') }}</a>{% endif %}
+</nav>

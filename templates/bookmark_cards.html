@@ -45,6 +45,9 @@
         </div>
         {% endif %}
         {{ post_text(item, tr("尚未获取 Post 正文，点击下方链接查看原帖。")) }}
+        {% if item.metadata_status == 'error' and item.metadata_error %}
+        <p class="muted fetch-error" style="margin:8px 0 0; color:var(--amber); overflow-wrap:anywhere;">{{ tr('失败原因：') }}{{ tr(item.metadata_error | fetch_error) }}</p>
+        {% endif %}
         {% if categories %}
         <details class="card-category">
             <summary>{{ tr('分类 ·') }} {{ category_names.get(item.category_id, tr('未分类')) }}</summary>

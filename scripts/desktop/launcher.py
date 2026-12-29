@@ -137,13 +137,15 @@ def start_website(repo, cdp):
 
     gate = ShutdownGate(project.app)
     host = project.LISTEN_HOST
-    with socket.socket() as check:
-        try:
-            check.bind((host, 8765))
-            port = 8765
-        except OSError:
-            port = 0
-    server = make_server(host, port, gate, threaded=True)
+    try:
+        with socket.socket() as probe:
+            probe.bind((host, 8765))
+    except OSError as exc:
+        raise RuntimeError("端口 8765 已被占用。请先关闭占用该端口的程序后再启动管理器。") from exc
+    try:
+        server = make_server(host, 8765, gate, threaded=True, passthrough_errors=True)
+    except (OSError, SystemExit) as exc:
+        raise RuntimeError("端口 8765 已被占用。请先关闭占用该端口的程序后再启动管理器。") from exc
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return project, gate, server, f"http://127.0.0.1:{server.server_port}"
 

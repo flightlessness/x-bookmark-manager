@@ -9,18 +9,23 @@ let lastDeleteJobId;
 let watchedDeleteJobId;
 
 const bulkTools = document.getElementById("bulk-tools");
+const unbookmarkFailures = document.getElementById("unbookmark-failures");
 const moreCards = document.getElementById("load-cards");
+const deleteStartUrl = bulkTools?.dataset.url || unbookmarkFailures?.dataset.startUrl || deleteJobPanel?.dataset.startUrl;
+const deleteCsrf = bulkTools?.dataset.csrf || unbookmarkFailures?.dataset.csrf || deleteJobPanel?.dataset.csrf;
 // These IDs are fixed at render time. New sync results cannot enter a pending selection.
 const pendingCards = new Set(JSON.parse(document.getElementById("pending-cards")?.textContent || "[]"));
 let pendingSelected = false;
 if (bulkTools) {
     const selectAll = document.getElementById("select-all-bookmarks");
     const bulkDelete = document.getElementById("bulk-delete");
+    const refetchSelected = document.getElementById("refetch-selected");
     const moveForm = document.getElementById("move-bookmarks-form");
     const moveSelected = document.getElementById("move-selected");
     const bulkStatus = document.getElementById("bulk-status");
     const categoryCounts = document.querySelectorAll("[data-category-count]");
     const choices = () => Array.from(document.querySelectorAll(".select-bookmark"));
+    const canSelect = Boolean(selectAll && bulkDelete);
 
     function updateSelection() {
         const cards = choices();
@@ -35,6 +40,12 @@ if (bulkTools) {
         });
         bulkDelete.textContent = selected ? uiText(`取消选中的收藏（${selected}）`, `Remove selected bookmarks (${selected})`) : uiText("取消选中的收藏", "Remove selected bookmarks");
         if (moveSelected) moveSelected.disabled = bulkActionRunning || selected === 0;
+        if (refetchSelected) {
+            refetchSelected.disabled = bulkActionRunning || selected === 0 || refetchSelected.dataset.busy === "1";
+            refetchSelected.textContent = selected
+                ? uiText(`重新获取信息（${selected}）`, `Refetch selected details (${selected})`)
+                : uiText("重新获取信息", "Refetch selected details");
+        }
         bulkTools.classList.toggle("has-selection", selected > 0 || bulkActionRunning);
     }
 
@@ -46,16 +57,19 @@ if (bulkTools) {
     }
 
     const grid = document.getElementById("bookmark-grid");
-    grid.addEventListener("change", event => {
-        if (event.target.matches(".select-bookmark")) updateSelection();
-    });
-    selectAll.addEventListener("change", () => {
-        pendingSelected = selectAll.checked;
-        choices().forEach(input => { input.checked = selectAll.checked; });
+    if (canSelect && grid) {
+        grid.addEventListener("change", event => {
+            if (event.target.matches(".select-bookmark")) updateSelection();
+        });
+        selectAll.addEventListener("change", () => {
+            pendingSelected = selectAll.checked;
+            choices().forEach(input => { input.checked = selectAll.checked; });
+            updateSelection();
+        });
         updateSelection();
-    });
-    updateSelection();
-    bulkTools.addEventListener("delete-job-updated", updateSelection);
+        bulkTools.addEventListener("delete-job-updated", updateSelection);
+        bulkTools.addEventListener("fetch-updated", updateSelection);
+    }
 
     let revision = 0;
     let cardObserver = null;
@@ -168,56 +182,104 @@ if (bulkTools) {
         }
     });
 
-    async function submitDeletion(tweetIds, message) {
-        if (!deleteJobPanel) {
-            bulkStatus.textContent = uiText("请重新启动 Mac 上的收藏管理器，再提交后台任务。", "Restart the manager on your Mac before submitting the task.");
-            return;
-        }
-        if (bulkActionRunning || deleteJobRunning || !tweetIds.length || !await showBookmarkDialog(message)) return;
-
-        setRunning(true);
-        bulkStatus.textContent = uiText("正在提交取消收藏…", "Submitting removal…");
-        try {
-            const body = new URLSearchParams({csrf_token: bulkTools.dataset.csrf});
-            tweetIds.forEach(id => body.append("tweet_id", id));
-            const response = await fetch(bulkTools.dataset.url, {
-                method: "POST", headers: {Accept: "application/json"}, body,
-                keepalive: body.toString().length < 60000,
-            });
-            const result = await response.json();
-            bulkStatus.textContent = result.message;
-            if (response.ok) {
-                deleteJobRunning = true;
-                watchedDeleteJobId = result.id;
-                deleteJobPanel.hidden = false;
-                deleteJobPanel.toggleAttribute("data-running", true);
-                deleteJobStatus.textContent = result.message;
-                deleteJobError.hidden = true;
+    if (canSelect && grid) {
+        bulkDelete.addEventListener("click", () => {
+            const selected = choices().filter(input => input.checked).map(input => input.value);
+            if (pendingSelected) pendingCards.forEach(id => selected.push(id));
+            const author = bulkTools.dataset.author;
+            const scope = author ? ` ${author} 的 ` : " ";
+            submitDeletion(selected,
+                uiText(`从 X 取消${scope}${selected.length} 条选中的收藏？成功项会移入本地回收站。`, `Remove ${selected.length} selected bookmarks${author ? ' from ' + author : ''} from X? Confirmed removals will move to local trash.`));
+        });
+        refetchSelected?.addEventListener("click", async () => {
+            if (refetchSelected.disabled) return;
+            const selected = choices().filter(input => input.checked).map(input => input.value);
+            if (pendingSelected) pendingCards.forEach(id => selected.push(id));
+            if (!selected.length) return;
+            refetchSelected.dataset.busy = "1";
+            updateSelection();
+            if (typeof startFetch === "function") await startFetch("selected", selected);
+            if (refetchSelected.dataset.busy === "1") {
+                refetchSelected.dataset.busy = "";
+                updateSelection();
             }
-        } catch {
-            bulkStatus.textContent = uiText("未能确认任务是否提交，请先查看后台进度。", "Submission could not be confirmed. Check progress before retrying.");
-        } finally {
-            setRunning(false);
-            refreshDeleteStatus();
-        }
+        });
+
+        grid.addEventListener("submit", event => {
+            const form = event.target;
+            if (!form.matches("form[data-background-delete]")) return;
+            event.preventDefault();
+            submitDeletion([form.elements.tweet_id.value], form.dataset.confirm);
+        });
     }
-
-    bulkDelete.addEventListener("click", () => {
-        const selected = choices().filter(input => input.checked).map(input => input.value);
-        if (pendingSelected) pendingCards.forEach(id => selected.push(id));
-        const author = bulkTools.dataset.author;
-        const scope = author ? ` ${author} 的 ` : " ";
-        submitDeletion(selected,
-            uiText(`从 X 取消${scope}${selected.length} 条选中的收藏？成功项会移入本地回收站。`, `Remove ${selected.length} selected bookmarks${author ? ' from ' + author : ''} from X? Confirmed removals will move to local trash.`));
-    });
-
-    grid.addEventListener("submit", event => {
-        const form = event.target;
-        if (!form.matches("form[data-background-delete]")) return;
-        event.preventDefault();
-        submitDeletion([form.elements.tweet_id.value], form.dataset.confirm);
-    });
 }
+
+async function submitDeletion(tweetIds, message) {
+    const bulkStatus = document.getElementById("bulk-status");
+    if (!deleteJobPanel) {
+        const notice = bulkStatus || deleteJobStatus;
+        if (notice) notice.textContent = uiText("请重新启动 Mac 上的收藏管理器，再提交后台任务。", "Restart the manager on your Mac before submitting the task.");
+        return;
+    }
+    if (bulkActionRunning || deleteJobRunning || !tweetIds.length || !await showBookmarkDialog(message)) return;
+
+    bulkActionRunning = true;
+    document.querySelectorAll("#retry-last-unbookmark, #retry-all-unbookmark").forEach(button => { button.disabled = true; });
+    bulkTools?.dispatchEvent(new Event("delete-job-updated"));
+    if (bulkStatus) bulkStatus.textContent = uiText("正在提交取消收藏…", "Submitting removal…");
+    try {
+        const body = new URLSearchParams({csrf_token: deleteCsrf});
+        tweetIds.forEach(id => body.append("tweet_id", id));
+        const response = await fetch(deleteStartUrl, {
+            method: "POST", headers: {Accept: "application/json"}, body,
+            keepalive: body.toString().length < 60000,
+        });
+        const result = await response.json();
+        if (bulkStatus) bulkStatus.textContent = result.message;
+        else if (deleteJobStatus) deleteJobStatus.textContent = result.message;
+        if (response.ok) {
+            deleteJobRunning = true;
+            watchedDeleteJobId = result.id;
+            deleteJobPanel.hidden = false;
+            deleteJobPanel.toggleAttribute("data-running", true);
+            deleteJobStatus.textContent = result.message;
+            deleteJobError.hidden = true;
+        }
+    } catch {
+        const fail = uiText("未能确认任务是否提交，请先查看后台进度。", "Submission could not be confirmed. Check progress before retrying.");
+        if (bulkStatus) bulkStatus.textContent = fail;
+        else if (deleteJobStatus) deleteJobStatus.textContent = fail;
+    } finally {
+        bulkActionRunning = false;
+        bulkTools?.dispatchEvent(new Event("delete-job-updated"));
+        refreshDeleteStatus();
+    }
+}
+
+function retryIds(button) {
+    const source = document.getElementById(`${button.id}-ids`);
+    try {
+        const ids = JSON.parse(source?.textContent || "[]");
+        return Array.isArray(ids) ? ids : [];
+    } catch {
+        return [];
+    }
+}
+
+document.getElementById("retry-last-unbookmark")?.addEventListener("click", event => {
+    const ids = retryIds(event.currentTarget);
+    submitDeletion(ids, uiText(
+        `重试上一轮尚未完成的 ${ids.length} 条取消收藏？成功项会移入本地回收站。`,
+        `Retry ${ids.length} unfinished removals from the last batch? Confirmed removals will move to local trash.`
+    ));
+});
+document.getElementById("retry-all-unbookmark")?.addEventListener("click", event => {
+    const ids = retryIds(event.currentTarget);
+    submitDeletion(ids, uiText(
+        `重试全部 ${ids.length} 条取消失败的收藏？成功项会移入本地回收站。`,
+        `Retry all ${ids.length} failed removals? Confirmed removals will move to local trash.`
+    ));
+});
 
 async function refreshDeleteStatus() {
     clearTimeout(deleteJobTimer);
@@ -231,6 +293,9 @@ async function refreshDeleteStatus() {
 
         deleteJobRunning = job.status === "running";
         deleteJobPanel.toggleAttribute("data-running", deleteJobRunning);
+        document.querySelectorAll("#retry-last-unbookmark, #retry-all-unbookmark").forEach(button => {
+            button.disabled = deleteJobRunning || bulkActionRunning;
+        });
         if (job.status === "idle") {
             deleteJobPanel.hidden = true;
             watchedDeleteJobId = null;
@@ -244,20 +309,22 @@ async function refreshDeleteStatus() {
         }
         lastDeleteJobId = job.id;
         const resolved = job.resolved_ids.length;
+        const failedIds = job.failed_ids || (job.failed_id ? [job.failed_id] : []);
+        const processed = resolved + failedIds.length;
         const local = job.local_removed || 0;
         const absent = resolved - job.removed - local;
         const failed = job.status === "failed";
-        const remaining = job.total - resolved - Number(Boolean(job.failed_id));
+        const remaining = Math.max(0, job.total - processed);
         deleteJobPanel.hidden = false;
         deleteJobError.hidden = !failed;
         if (failed) {
             deleteJobError.textContent = job.failed_id ? uiText(`帖子 ${job.failed_id} · ${job.error}`, `Post ${job.failed_id} · ${job.error}`) : job.error;
         }
         const summary = deleteJobRunning
-            ? uiText(`已处理 ${resolved} / ${job.total} 条。可以离开此页，Mac 会继续处理。`, `Processed ${resolved} / ${job.total}. You can leave this page while your Mac continues.`)
+            ? uiText(`已处理 ${processed} / ${job.total} 条。可以离开此页，Mac 会继续处理。`, `Processed ${processed} / ${job.total}. You can leave this page while your Mac continues.`)
             : uiText(
-                `${failed ? "取消收藏已停止。" : "取消收藏完成。"}已核对取消 ${job.removed} 条，仅本地移除 ${local} 条，已不在本地 ${absent} 条，未处理 ${remaining} 条。`,
-                `${failed ? "Removal stopped." : "Removal complete."} Removed: ${job.removed}. Local only: ${local}. Already absent locally: ${absent}. Unprocessed: ${remaining}.`
+                `${remaining ? "取消收藏已停止。" : "取消收藏完成。"}已核对取消 ${job.removed} 条，仅本地移除 ${local} 条，已不在本地 ${absent} 条，失败 ${failedIds.length} 条，未处理 ${remaining} 条。`,
+                `${remaining ? "Removal stopped." : "Removal complete."} Removed: ${job.removed}. Local only: ${local}. Already absent locally: ${absent}. Failed: ${failedIds.length}. Unprocessed: ${remaining}.`
             );
         if (deleteJobStatus.textContent !== summary) deleteJobStatus.textContent = summary;
 
@@ -288,7 +355,8 @@ function applyDeletedBookmarks(job) {
         if (resolved.has(card.dataset.bookmarkId)) card.remove();
     });
     showResultCount();
-    document.querySelector(".count").textContent = job.bookmark_count;
+    const bookmarkCount = document.getElementById("home-bookmark-count");
+    if (bookmarkCount) bookmarkCount.textContent = job.bookmark_count;
     document.querySelectorAll("[data-category-count]").forEach(entry => {
         entry.textContent = job.category_counts[entry.dataset.categoryCount] ?? 0;
     });
